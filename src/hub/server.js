@@ -2,15 +2,15 @@ import { createServer } from 'node:http';
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
-import { join, resolve } from 'node:path';
+import { basename, extname, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { config } from '../config.js';
 import { todayIn, formatTanggal } from '../time.js';
 import { COOKIE_NAME, parseCookies } from './auth.js';
 import { BundleError, extractBundle } from './bundle.js';
-import { chatWithInstance, listClaudeInstances, resetAgentSession } from './claudeAgent.js';
 import { driveConfigured } from './gdrive.js';
+import { StudioError } from './studio.js';
 import { getInsights } from './insights.js';
 import { makeThumb, thumbPath } from './renderer.js';
 
@@ -41,7 +41,7 @@ class HttpError extends Error {
 - deps: { hubStore, store, auth, worker, archiver, publisher, notifyChatId, tg(text) }
  */
 export function startHubServer(deps) {
-  const { hubStore, store, auth, worker, archiver, publisher, notifyChatId, tg } = deps;
+  const { hubStore, store, auth, worker, archiver, studio, publisher, notifyChatId, tg } = deps;
   const tz = config.schedule.timezone;
   const jobsRoot = resolve(config.hub.dir, 'jobs');
   const incoming = resolve(config.hub.dir, 'incoming');
@@ -179,9 +179,22 @@ export function startHubServer(deps) {
 
   function serveVideo(req, res, j) {
     if (!j.video_path || !existsSync(j.video_path)) throw new HttpError(404, 'Video tidak ada di server');
-    const size = statSync(j.video_path).size;
+    return serveFile(req, res, j.video_path, 'video/mp4', 'private, max-age=300');
+  }
+
+  const FILE_TYPES = {
+    '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm',
+    '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif',
+    '.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.flac': 'audio/flac', '.ogg': 'audio/ogg',
+    '.txt': 'text/plain; charset=utf-8', '.md': 'text/plain; charset=utf-8', '.srt': 'text/plain; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+  };
+
+  /** Kirim file dengan dukungan Range (untuk video/audio yang bisa di-seek). */
+  function serveFile(req, res, file, type, cache = 'private, no-cache', extra = {}) {
+    const size = statSync(file).size;
     const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
-    const base = { ...SECURITY_HEADERS, 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes', 'Cache-Control': 'private, max-age=300' };
+    const base = { ...SECURITY_HEADERS, 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Cache-Control': cache, ...extra };
     if (range && (range[1] || range[2])) {
       let start = range[1] ? Number(range[1]) : size - Number(range[2]);
       let end = range[1] && range[2] ? Number(range[2]) : size - 1;
@@ -192,10 +205,61 @@ export function startHubServer(deps) {
         return res.end();
       }
       res.writeHead(206, { ...base, 'Content-Range': `bytes ${start}-${end}/${size}`, 'Content-Length': end - start + 1 });
-      return createReadStream(j.video_path, { start, end }).pipe(res);
+      return createReadStream(file, { start, end }).pipe(res);
     }
     res.writeHead(200, { ...base, 'Content-Length': size });
-    createReadStream(j.video_path).pipe(res);
+    createReadStream(file).pipe(res);
+  }
+
+  // ---------- Studio (AI Agent berbasis skill) ----------
+  async function studioRoute(req, res, url, path) {
+    const body = async () => JSON.parse((await readBody(req, 256 * 1024)) || '{}');
+
+    if (req.method === 'GET' && path === '/api/studio/meta') {
+      return json(res, 200, { skills: studio.skills(), instances: studio.instances(), root: studio.root });
+    }
+    if (req.method === 'GET' && path === '/api/studio/sessions') {
+      return json(res, 200, { sessions: studio.list() });
+    }
+    if (req.method === 'POST' && path === '/api/studio/sessions') {
+      const b = await body();
+      return json(res, 201, { session: studio.create({ skill: b.skill, idea: b.idea, instanceId: b.instanceId }) });
+    }
+    if (req.method === 'GET' && path === '/api/studio/file') {
+      const rel = url.searchParams.get('path') || '';
+      const file = studio.resolveFile(rel);
+      const ext = extname(file).toLowerCase();
+      const type = FILE_TYPES[ext] || 'application/octet-stream';
+      const download = url.searchParams.get('download') === '1' || type === 'application/octet-stream';
+      // teks/JSON dikirim sebagai teks polos agar tidak pernah dieksekusi browser
+      const extra = download ? { 'Content-Disposition': `attachment; filename="${basename(file).replace(/"/g, '')}"` } : {};
+      return serveFile(req, res, file, type, 'private, no-cache', extra);
+    }
+
+    const m = /^\/api\/studio\/sessions\/([0-9a-f-]{36})(?:\/(message|stop|delete|upload))?$/.exec(path);
+    if (!m) throw new HttpError(404, 'Tidak ditemukan');
+    const [, id, action] = m;
+    if (req.method === 'GET' && !action) return json(res, 200, { session: studio.get(id) });
+    if (req.method !== 'POST' || !action) throw new HttpError(405, 'Metode tidak didukung');
+    switch (action) {
+      case 'message': {
+        const b = await body();
+        return json(res, 200, { session: studio.send(id, { text: b.text, attachments: b.attachments }) });
+      }
+      case 'stop':
+        studio.stop(id);
+        return json(res, 200, { ok: true });
+      case 'delete':
+        studio.remove(id);
+        return json(res, 200, { ok: true });
+      case 'upload': {
+        const limit = config.studio.maxUploadMb * 1024 * 1024;
+        if (Number(req.headers['content-length'] || 0) > limit) throw new HttpError(413, `File maksimal ${config.studio.maxUploadMb} MB`);
+        return json(res, 201, await studio.saveUpload(id, url.searchParams.get('name'), req, limit));
+      }
+      default:
+        throw new HttpError(404, 'Aksi tidak dikenal');
+    }
   }
 
   async function jobAction(req, res, id, action) {
@@ -294,7 +358,7 @@ export function startHubServer(deps) {
         if (r.reason === 'blocked') console.warn(`[hub] login diblokir sementara untuk ${ip}`);
         return redirect(res, `/?e=${r.reason}`);
       }
-      tg(`ðŸ” Login baru ke Render Hub\nIP: ${ip}\nBrowser: ${String(ua ?? '-').slice(0, 150)}\n\nBukan kamu? Buka Render Hub â†’ "Logout semua sesi", atau kirim /logoutall`);
+      tg(`🔐 Login baru ke Render Hub\nIP: ${ip}\nBrowser: ${String(ua ?? '-').slice(0, 150)}\n\nBukan kamu? Buka Render Hub → "Logout semua sesi", atau kirim /logoutall`);
       return redirect(res, '/', { 'Set-Cookie': cookie(r.sid, config.hub.sessionDays * 86400) });
     }
 
@@ -322,7 +386,7 @@ export function startHubServer(deps) {
     if (req.method === 'POST' && path === '/api/upload') return handleUpload(req, res);
     if (req.method === 'POST' && path === '/api/logout-all') {
       const n = auth.logoutAll();
-      tg(`ðŸ”’ Semua sesi Render Hub (${n}) sudah dikeluarkan.`);
+      tg(`🔒 Semua sesi Render Hub (${n}) sudah dikeluarkan.`);
       return send(res, 200, '{"ok":true}', { 'Content-Type': 'application/json; charset=utf-8', 'Set-Cookie': cookie('', 0) });
     }
 
@@ -330,20 +394,14 @@ export function startHubServer(deps) {
       return json(res, 200, await getInsights({ refresh: url.searchParams.get('refresh') === '1' }));
     }
 
-    if (req.method === 'GET' && path === '/api/agent/instances') {
-      return json(res, 200, { instances: listClaudeInstances() });
-    }
-
-    if (req.method === 'POST' && path === '/api/agent/chat') {
-      const body = JSON.parse((await readBody(req, 256 * 1024)) || '{}');
-      const result = await chatWithInstance(body);
-      return json(res, 200, result);
-    }
-
-    if (req.method === 'POST' && path === '/api/agent/reset') {
-      const body = JSON.parse((await readBody(req, 64 * 1024)) || '{}');
-      resetAgentSession(body.sessionId);
-      return json(res, 200, { ok: true });
+    if (path.startsWith('/api/studio/')) {
+      if (!studio) throw new HttpError(503, 'Studio tidak aktif');
+      try {
+        return await studioRoute(req, res, url, path);
+      } catch (err) {
+        if (err instanceof StudioError) throw new HttpError(err.status, err.message);
+        throw err;
+      }
     }
 
     let m = /^\/media\/(\d+)\.jpg$/.exec(path);

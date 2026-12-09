@@ -83,6 +83,22 @@ SERVER (web, lewat Cloudflare Tunnel):
    → [📦 Arsipkan sekarang] atau otomatis ARCHIVE_AFTER_DAYS (3) hari → Google Drive (cek MD5) → hapus lokal
 ```
 
+### Studio (menu AI Agent)
+
+Membuat video langsung dari web memakai skill Claude Code di proyek FBPRO (Rani & Reno, Explainer 3D, Horor paper-cut, Pixel series, 3D "what if"):
+
+```
+pilih skill → tulis ide → Claude menganalisis + menulis naskah (narasi.txt tampil di chat)
+→ unggah .wav lewat 📎 → Claude impor audio, bangun adegan, render preview (video tampil di chat)
+→ revisi lewat chat → "render final"
+```
+
+- Tiap proyek = satu sesi `claude -p` di `STUDIO_DIR` (default `~/projects/FBPRO`), dilanjutkan dengan `--resume`, jadi Claude ingat seluruh percakapan. Riwayat chat tersimpan di `HUB_DIR/studio/<id>.json`; audio unggahan di `STUDIO_DIR/inbox/<id>/`.
+- Claude boleh memakai Bash/Read/Write/Edit/Agent/WebSearch di folder proyek (tanpa dialog izin), karena user tidak bisa menjawab dialog dari web. Hub sudah dilindungi login token harian.
+- File yang disebut Claude (`contents/…`, `topics/…`, `series/…`, `briefs/…`) bisa dibuka/diputar dari web; folder lain (mis. `.env`, `.claude`) tidak bisa.
+- Bila Claude bekerja lebih dari 1 menit, bot mengabari lewat Telegram saat selesai.
+- **Syarat:** bot dijalankan dengan **PM2 di host** (bukan Docker), karena Studio memakai `claude` CLI, `~/claude-instances`, Python `.venv`, ffmpeg, dan Chromium milik host. Siapkan dari laptop: `bash fbpro-sync.sh --setup`.
+
 ### Login
 
 - **Token harian**: 32 karakter acak, berganti tiap 00:00 WIB. Dikirim bot ke chat pertama di `ALLOWED_CHAT_IDS`; minta kapan saja dengan `/token`. Hanya token hari ini yang berlaku.

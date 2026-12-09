@@ -5,7 +5,7 @@ import { basename, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 const INSTANCES_ROOT = join(process.env.CLAUDE_INSTANCES_ROOT || homedir(), 'claude-instances');
-const CLAUDE_BIN = process.env.CLAUDE_BIN || 'claude';
+export const CLAUDE_BIN = process.env.CLAUDE_BIN || 'claude';
 const CLAUDE_TIMEOUT_MS = Number(process.env.CLAUDE_TIMEOUT_MS || 65000);
 const sessions = new Map();
 
@@ -25,7 +25,7 @@ export function resolveInstanceDir(instanceId) {
     return existsSync(full) && statSync(full).isDirectory() ? full : null;
 }
 
-function ensureWorkspaceTrusted(configDir, workDir) {
+export function ensureWorkspaceTrusted(configDir, workDir) {
     const cfgFile = join(configDir, '.claude.json');
     let data = {};
     if (existsSync(cfgFile)) {
@@ -46,7 +46,7 @@ function ensureWorkspaceTrusted(configDir, workDir) {
     }
 }
 
-function stripAnsiAndTui(str) {
+export function stripAnsiAndTui(str) {
     return str
         .replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '')
         .replace(/\x1B\][^\x07]*(\x07|\x1B\\)/g, '')
@@ -59,7 +59,7 @@ function stripAnsiAndTui(str) {
         .join('\n');
 }
 
-function killTree(pid) {
+export function killTree(pid) {
     if (!pid) return;
     try {
         process.kill(-pid, 'SIGKILL');

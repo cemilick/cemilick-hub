@@ -34,18 +34,6 @@ function hubApp() {
   let modalUpdate = null;
   let lastSig = '';
 
-  let agentState = {
-    instances: [],
-    selectedInstance: '',
-    sessionId: null,
-    systemContext: 'Jawab ringkas, teknis, dan langsung ke inti.',
-    workingDir: '',
-    messages: [],
-    sending: false,
-    loaded: false,
-    draft: '',
-    settingsOpen: false,
-  };
 
   // ---------- util ----------
   function h(tag, attrs = {}, ...kids) {
@@ -96,6 +84,7 @@ function hubApp() {
   const fmtDay = (s) => (s ? toDate(s).toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' }) : '—');
   const fmtDur = (s) => (s ? `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, '0')}` : '—');
   const fmtMb = (b) => (b ? `${(b / 1e6).toFixed(1)} MB` : '—');
+  const fmtSize = (b) => (b == null ? '—' : b >= 1e6 ? fmtMb(b) : b >= 1e3 ? `${Math.round(b / 1e3)} KB` : `${b} B`);
 
   function badge(j) {
     if (j.archiveStatus === 'ARCHIVED') return ['Diarsip', 'gray'];
@@ -518,12 +507,12 @@ function hubApp() {
     return { update };
   }
 
-  // ---------- halaman: AI Agent ----------
+  // ---------- halaman: AI Agent (Studio berbasis skill) ----------
   // Markdown ringan yang aman (dibangun lewat DOM, tanpa innerHTML):
   // blok ``` kode ```, `inline code`, **tebal**, dan tautan http(s).
   function renderInline(text) {
     const out = [];
-    const re = /(`[^`\n]+`|\*\*[^*\n]+\*\*|https?:\/\/[^\s<>()]+)/g;
+    const re = /(`[^`\n]+`|\*\*[^*\n]+\*\*|(?<![\w*])\*[^*\s][^*\n]*\*(?![\w*])|https?:\/\/[^\s<>()]+)/g;
     let last = 0;
     let m;
     while ((m = re.exec(text))) {
@@ -531,6 +520,7 @@ function hubApp() {
       const t = m[0];
       if (t.startsWith('`')) out.push(h('code', {}, t.slice(1, -1)));
       else if (t.startsWith('**')) out.push(h('b', {}, t.slice(2, -2)));
+      else if (t.startsWith('*')) out.push(h('em', {}, t.slice(1, -1)));
       else out.push(h('a', { href: t, target: '_blank', rel: 'noopener' }, t));
       last = m.index + t.length;
     }
@@ -563,260 +553,587 @@ function hubApp() {
     }
   }
 
-  function buildAgent(view) {
-    const refreshBtn = h('button', {
-      type: 'button',
-      class: 'ghost small',
-      onclick: async () => {
-        await refreshAgentInstances(true);
-        if (route === 'agent') go();
-      },
-    }, '↻ Muat ulang room');
-    const resetBtn = h('button', {
-      type: 'button',
-      class: 'ghost small',
-      disabled: !agentState.selectedInstance || agentState.sending || !agentState.messages.length,
-      onclick: async () => {
-        if (!confirm('Mulai percakapan baru? Riwayat chat room ini akan dihapus.')) return;
-        if (agentState.sessionId) await api('/api/agent/reset', { sessionId: agentState.sessionId }).catch(() => { });
-        agentState.sessionId = null;
-        agentState.messages = [];
-        notice('Context sesi direset', 'ok');
-        go();
-      },
-    }, 'Percakapan baru');
-    $('topActions').replaceChildren(resetBtn, refreshBtn);
+  const studio = { meta: null, sessions: [], drafts: new Map(), pending: new Map() };
+  const STEPS = ['Ide', 'Naskah', 'Audio .wav', 'Preview', 'Final'];
+  const QUICK = [
+    ['👍 Lanjut', 'Oke, lanjut.'],
+    ['✏️ Revisi', 'Revisi: '],
+    ['🎬 Render preview', 'Audio sudah lengkap. Lanjutkan sampai render preview.'],
+    ['🎞️ Render final', 'Preview sudah oke. Render versi final.'],
+    ['📊 Status render', 'Bagaimana status render-nya? Cek log dan file hasilnya.'],
+  ];
 
-    if (!agentState.loaded) {
-      view.append(h('section', { class: 'card agent-empty' }, h('div', { class: 'spinner' }), h('p', { class: 'muted small' }, 'Memuat daftar room…')));
-      return { update() { } };
-    }
+  const skillOf = (id) => studio.meta?.skills.find((s) => s.id === id) || { id, label: id, emoji: '✨', audio: [], blurb: '' };
+  const fileUrl = (p, v) => `/api/studio/file?path=${encodeURIComponent(p)}${v ? `&v=${Math.round(v)}` : ''}`;
+  const extOf = (p) => (p.split('.').pop() || '').toLowerCase();
+  const baseName = (p) => p.split('/').pop();
 
-    if (!agentState.selectedInstance) {
-      view.append(h('section', { class: 'card agent-empty' },
-        h('div', { class: 'agent-empty-ico' }, '🤖'),
-        h('b', {}, 'Belum ada instance Claude'),
-        h('p', { class: 'muted small' }, 'Tidak ada folder instance di server (', h('code', {}, '~/claude-instances'), '). Jalankan sync terlebih dahulu lalu klik "Muat ulang room".')));
-      return { update() { } };
-    }
+  function sessionBadge(s) {
+    if (s.status === 'running') return h('span', { class: 'badge blue' }, 'Sedang dikerjakan');
+    if (s.status === 'error') return h('span', { class: 'badge red' }, 'Error');
+    return h('span', { class: 'badge teal' }, 'Menunggu balasanmu');
+  }
 
-    const room = agentState.selectedInstance;
+  function fmtAgo(ms) {
+    const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+    if (s < 60) return 'baru saja';
+    if (s < 3600) return `${Math.floor(s / 60)} menit lalu`;
+    if (s < 86400) return `${Math.floor(s / 3600)} jam lalu`;
+    return new Date(ms).toLocaleDateString('id-ID', { day: 'numeric', month: 'short' });
+  }
 
-    // --- pengaturan (bisa dilipat) ---
-    const ctxInput = h('input', {
-      type: 'text',
-      value: agentState.systemContext,
-      placeholder: 'Instruksi context / role untuk room ini',
-      oninput: (e) => { agentState.systemContext = e.target.value; },
-    });
-    const cwdInput = h('input', {
-      type: 'text',
-      value: agentState.workingDir,
-      placeholder: 'mis. /home/cemilick/projects/TWEXX (opsional)',
-      oninput: (e) => { agentState.workingDir = e.target.value; },
-    });
-    const settings = h('details', { class: 'agent-settings', open: agentState.settingsOpen || null },
-      h('summary', {}, 'Pengaturan room',
-        h('span', { class: 'muted small agent-settings-sum' }, agentState.workingDir.trim() ? ` · ${agentState.workingDir.trim()}` : '')),
-      h('div', { class: 'agent-context-grid' },
-        h('label', { class: 'field' }, h('span', { class: 'small muted' }, 'Context / Role'), ctxInput),
-        h('label', { class: 'field' }, h('span', { class: 'small muted' }, 'Working directory di server'), cwdInput)));
-    settings.addEventListener('toggle', () => { agentState.settingsOpen = settings.open; });
+  const fmtClock = (ms) => {
+    const s = Math.max(0, Math.floor(ms / 1000));
+    return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+  };
 
-    // --- daftar pesan ---
-    const msgList = h('div', { class: 'agent-messages' });
+  async function loadStudioMeta(force = false) {
+    if (studio.meta && !force) return studio.meta;
+    studio.meta = await api('/api/studio/meta');
+    renderAgentSubmenu();
+    return studio.meta;
+  }
 
-    function bubble(m) {
-      const who = m.role === 'user' ? 'Anda' : m.role === 'error' ? 'Error' : room;
-      const head = h('div', { class: 'agent-msg-role' }, h('span', {}, who));
-      if (m.role === 'assistant') {
-        const copy = h('button', { type: 'button', class: 'ghost small msg-copy', title: 'Salin balasan', onclick: () => copyText(m.content, copy) }, 'Salin');
-        head.append(copy);
+  async function loadStudioSessions() {
+    studio.sessions = (await api('/api/studio/sessions')).sessions;
+    renderAgentSubmenu();
+    return studio.sessions;
+  }
+
+  function buildAgent(view, args = []) {
+    const [mode, param] = args;
+    if (mode === 'new' && param) return buildStudioNew(view, param);
+    if (mode === 'p' && param) return buildStudioProject(view, param);
+    return buildStudioHome(view);
+  }
+
+  function loadingCard(text) {
+    return h('section', { class: 'card agent-empty' }, h('div', { class: 'spinner' }), h('p', { class: 'muted small' }, text));
+  }
+
+  // --- beranda Studio: pilih skill + daftar proyek ---
+  function buildStudioHome(view) {
+    $('pageTitle').textContent = 'AI Agent · Studio';
+    const reload = h('button', { class: 'ghost small', onclick: () => paint(true) }, '↻ Muat ulang');
+    $('topActions').replaceChildren(reload);
+    const skillsBox = h('section', { class: 'skill-grid' });
+    const listBox = h('section', { class: 'card' });
+    const warn = h('div');
+    view.append(
+      warn,
+      h('h2', { class: 'section-title' }, 'Buat video baru'), skillsBox,
+      h('h2', { class: 'section-title' }, 'Proyek'), listBox,
+    );
+    skillsBox.append(loadingCard('Memuat skill…'));
+
+    async function paint(force) {
+      reload.disabled = true;
+      try {
+        const [meta] = await Promise.all([loadStudioMeta(force), loadStudioSessions()]);
+        if (route !== 'agent') return;
+        const warns = [];
+        if (!meta.skills.length) warns.push(['Tidak ada skill di ', h('code', {}, `${meta.root}/.claude/skills`), '. Jalankan ', h('code', {}, 'bash fbpro-sync.sh'), ' dari laptop.']);
+        if (!meta.instances.list.length) warns.push(['Belum ada akun Claude di ', h('code', {}, '~/claude-instances'), ' server.']);
+        warn.replaceChildren(...warns.map((w) => h('p', { class: 'hint small' }, '⚠️ ', ...w)));
+        skillsBox.replaceChildren(...meta.skills.map((s) => h('a', { class: 'skill-card', href: `#/agent/new/${s.id}` },
+          h('span', { class: 'skill-emoji' }, s.emoji),
+          h('b', {}, s.label),
+          h('span', { class: 'muted small' }, s.blurb),
+          h('span', { class: 'skill-go small' }, 'Mulai →'))));
+        paintList();
+      } catch (err) {
+        skillsBox.replaceChildren(h('p', { class: 'small err' }, `Gagal memuat Studio: ${err.message}`));
+      } finally {
+        reload.disabled = false;
       }
-      return h('div', { class: `agent-msg ${m.role}` }, head,
-        h('div', { class: 'agent-msg-body' }, m.role === 'assistant' ? renderRich(m.content) : m.content));
     }
 
-    function paintMessages() {
-      const kids = agentState.messages.length
-        ? agentState.messages.map(bubble)
-        : [h('div', { class: 'agent-welcome' },
-          h('div', { class: 'agent-empty-ico' }, '💬'),
-          h('b', {}, `Chat dengan ${room}`),
-          h('p', { class: 'muted small' }, 'Ketik pesan di bawah. Enter untuk kirim, Shift+Enter untuk baris baru.'))];
-      if (agentState.sending) {
-        kids.push(h('div', { class: 'agent-msg assistant pending' },
-          h('div', { class: 'agent-msg-role' }, h('span', {}, room)),
-          h('div', { class: 'typing' }, h('i'), h('i'), h('i'), h('span', { class: 'muted small' }, 'Claude sedang memproses…'))));
+    function paintList() {
+      const list = studio.sessions;
+      listBox.replaceChildren(
+        h('div', { class: 'card-head' }, h('b', {}, 'Semua proyek'), h('span', { class: 'muted small' }, `${list.length} proyek`)),
+        list.length
+          ? h('div', { class: 'project-list' }, list.map((s) => {
+            const k = skillOf(s.skill);
+            return h('a', { class: 'project-row', href: `#/agent/p/${s.id}` },
+              h('span', { class: 'project-emoji' }, k.emoji),
+              h('div', { class: 'grow' },
+                h('div', { class: 'row' }, h('b', { class: 'clip' }, s.title), sessionBadge(s)),
+                h('span', { class: 'muted small clip' }, `${k.label} · ${fmtAgo(s.updatedAt)}${s.fileCount ? ` · ${s.fileCount} file` : ''}`),
+                s.preview ? h('span', { class: 'small clip project-preview' }, s.preview.replace(/[`*]+/g, '')) : null));
+          }))
+          : h('p', { class: 'muted small empty' }, 'Belum ada proyek. Pilih jenis video di atas untuk mulai.'),
+      );
+    }
+
+    paint(false);
+    const timer = setInterval(async () => {
+      if (document.hidden) return;
+      await loadStudioSessions().catch(() => { });
+      if (route === 'agent') paintList();
+    }, 5000);
+    return { update() { }, destroy: () => clearInterval(timer) };
+  }
+
+  // --- form ide untuk skill tertentu ---
+  function buildStudioNew(view, skillId) {
+    $('topActions').replaceChildren(h('a', { class: 'small', href: '#/agent' }, '← Semua proyek'));
+    view.append(loadingCard('Memuat…'));
+    (async () => {
+      let meta;
+      try {
+        meta = await loadStudioMeta();
+      } catch (err) {
+        view.replaceChildren(h('p', { class: 'small err' }, err.message));
+        return;
       }
-      msgList.replaceChildren(...kids);
-      msgList.scrollTop = msgList.scrollHeight;
-    }
+      if (route !== 'agent') return;
+      const k = meta.skills.find((s) => s.id === skillId);
+      if (!k) {
+        view.replaceChildren(h('section', { class: 'card agent-empty' }, h('b', {}, `Skill "${skillId}" tidak ditemukan`), h('a', { href: '#/agent' }, '← Kembali')));
+        return;
+      }
+      $('pageTitle').textContent = `${k.emoji} ${k.label}`;
+      const idea = h('textarea', { rows: 6, maxlength: 8000, placeholder: k.placeholder });
+      idea.value = studio.drafts.get(`new:${skillId}`) || '';
+      idea.addEventListener('input', () => studio.drafts.set(`new:${skillId}`, idea.value));
+      const inst = meta.instances.list.length > 1
+        ? h('select', { class: 'select' }, meta.instances.list.map((i) => h('option', { value: i, selected: i === meta.instances.default || null }, i)))
+        : null;
+      const btn = h('button', { type: 'submit', class: 'primary', disabled: !meta.instances.list.length || null }, 'Mulai buat naskah →');
+      const form = h('form', {
+        class: 'card new-form',
+        onsubmit: async (e) => {
+          e.preventDefault();
+          if (!idea.value.trim()) return idea.focus();
+          btn.disabled = true;
+          btn.textContent = 'Memulai…';
+          try {
+            const r = await api('/api/studio/sessions', { skill: skillId, idea: idea.value, instanceId: inst?.value });
+            studio.drafts.delete(`new:${skillId}`);
+            location.hash = `#/agent/p/${r.session.id}`;
+          } catch (err) {
+            notice(err.message, 'err');
+            btn.disabled = false;
+            btn.textContent = 'Mulai buat naskah →';
+          }
+        },
+      },
+      h('div', { class: 'new-head' },
+        h('span', { class: 'skill-emoji big' }, k.emoji),
+        h('div', {}, h('h2', {}, k.label), h('p', { class: 'muted small' }, k.blurb))),
+      h('ol', { class: 'steps' }, STEPS.map((s, i) => h('li', { class: i === 0 ? 'on' : '' }, h('span', {}, i + 1), s))),
+      h('label', { class: 'field' }, h('b', {}, 'Mau video seperti apa?'),
+        h('span', { class: 'muted small' }, 'Tulis ide seadanya: topik, sudut pandang, gaya, atau contoh hook. Claude akan menganalisis, menulis naskah, lalu menunggu audio darimu.'),
+        idea),
+      inst ? h('label', { class: 'field inline' }, h('span', { class: 'small muted' }, 'Akun Claude'), inst) : null,
+      k.audio.length ? h('p', { class: 'hint small' }, '🎙️ Setelah naskah jadi, kamu akan diminta mengunggah: ', ...k.audio.flatMap((a, i) => [i ? ', ' : '', h('code', {}, a)])) : null,
+      h('details', { class: 'skill-about' }, h('summary', { class: 'small' }, 'Tentang skill ini'), h('p', { class: 'muted small' }, k.description)),
+      h('div', { class: 'actions end' }, btn));
+      idea.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) form.requestSubmit();
+      });
+      view.replaceChildren(form);
+      idea.focus();
+    })();
+    return { update() { } };
+  }
 
-    // --- form input ---
-    const textInput = h('textarea', {
-      rows: 1,
-      placeholder: `Kirim pesan ke ${room}…`,
-      disabled: agentState.sending,
-    });
-    textInput.value = agentState.draft || '';
-    const autoGrow = () => {
-      textInput.style.height = 'auto';
-      textInput.style.height = `${Math.min(textInput.scrollHeight, 200)}px`;
+  // --- percakapan proyek ---
+  function buildStudioProject(view, id) {
+    let s = null;
+    let sig = '';
+    let timer = null;
+    let tick = null;
+    let alive = true;
+    const openGroups = new Set();
+    const textCache = new Map();
+
+    const head = h('section', { class: 'card project-head' });
+    const msgs = h('div', { class: 'studio-messages' });
+    const live = h('div', { class: 'studio-live', hidden: true });
+    const filesBox = h('aside', { class: 'card studio-files' });
+    const chips = h('div', { class: 'attach-chips' });
+    const fileInput = h('input', { type: 'file', accept: 'audio/*,.wav,.mp3,.m4a,.flac,.ogg', multiple: true, hidden: true });
+    const attachBtn = h('button', { type: 'button', class: 'ghost icon-btn attach-btn', title: 'Lampirkan audio (.wav)', onclick: () => fileInput.click() }, '📎');
+    const text = h('textarea', { rows: 1, placeholder: 'Balas, minta revisi, atau lampirkan audio…' });
+    const sendBtn = h('button', { type: 'submit', class: 'primary' }, 'Kirim');
+    const audioHint = h('p', { class: 'muted small composer-hint' });
+    const quick = h('div', { class: 'quick' }, QUICK.map(([label, t]) => h('button', {
+      type: 'button',
+      class: 'chip small',
+      onclick: () => {
+        text.value = t;
+        text.dispatchEvent(new Event('input'));
+        text.focus();
+        text.setSelectionRange(t.length, t.length);
+      },
+    }, label)));
+    const form = h('form', { class: 'composer', onsubmit: (e) => { e.preventDefault(); send(); } },
+      quick, chips, h('div', { class: 'composer-row' }, attachBtn, text, sendBtn), audioHint);
+
+    const pend = () => {
+      if (!studio.pending.has(id)) studio.pending.set(id, []);
+      return studio.pending.get(id);
     };
-    textInput.addEventListener('input', () => { agentState.draft = textInput.value; autoGrow(); });
-    textInput.addEventListener('keydown', (e) => {
+
+    view.append(h('div', { class: 'studio-layout' },
+      h('div', { class: 'studio-main' }, head, h('section', { class: 'card studio-chat' }, msgs, live, form)),
+      filesBox), fileInput);
+    $('topActions').replaceChildren(h('a', { class: 'small', href: '#/agent' }, '← Semua proyek'));
+    msgs.append(loadingCard('Memuat proyek…'));
+
+    const autoGrow = () => {
+      text.style.height = 'auto';
+      text.style.height = `${Math.min(text.scrollHeight, 220)}px`;
+    };
+    text.value = studio.drafts.get(id) || '';
+    text.addEventListener('input', () => { studio.drafts.set(id, text.value); autoGrow(); });
+    text.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
         form.requestSubmit();
       }
     });
-    const sendBtn = h('button', { type: 'submit', class: 'primary', disabled: agentState.sending }, agentState.sending ? 'Memproses…' : 'Kirim');
-
-    const form = h('form', {
-      class: 'agent-form',
-      onsubmit: async (e) => {
-        e.preventDefault();
-        const prompt = textInput.value.trim();
-        if (!prompt || agentState.sending) return;
-
-        agentState.sending = true;
-        agentState.draft = '';
-        const reqRoom = room;
-        agentState.messages.push({ role: 'user', content: prompt });
-        go();
-
-        try {
-          const res = await api('/api/agent/chat', {
-            instanceId: reqRoom,
-            message: prompt,
-            sessionId: agentState.sessionId,
-            systemContext: agentState.systemContext,
-            workingDir: agentState.workingDir.trim() || undefined,
-          });
-          // abaikan balasan jika user sudah pindah room selama menunggu
-          if (agentState.selectedInstance === reqRoom) {
-            agentState.sessionId = res.sessionId;
-            agentState.messages = res.messages || agentState.messages;
-          }
-        } catch (err) {
-          if (agentState.selectedInstance === reqRoom) agentState.messages.push({ role: 'error', content: err.message });
-          notice(err.message, 'err');
-        } finally {
-          agentState.sending = false;
-          if (route === 'agent') go();
-        }
-      },
-    }, textInput, sendBtn);
-
-    paintMessages();
-
-    view.append(h('section', { class: 'card agent-room' },
-      h('div', { class: 'agent-head' },
-        h('div', { class: 'agent-title' },
-          h('span', { class: 'agent-avatar' }, room.slice(0, 1).toUpperCase()),
-          h('div', { class: 'grow' },
-            h('b', { class: 'clip' }, room),
-            h('span', { class: 'muted small' }, agentState.sessionId ? `Session ${agentState.sessionId.slice(0, 8)} · ${agentState.messages.length} pesan` : 'Sesi baru'))),
-        agentState.sending ? h('span', { class: 'badge blue' }, 'Memproses') : h('span', { class: 'badge green' }, 'Siap')),
-      settings,
-      msgList,
-      form));
-
-    requestAnimationFrame(() => {
-      autoGrow();
-      msgList.scrollTop = msgList.scrollHeight;
-      if (!agentState.sending && !('ontouchstart' in window)) textInput.focus();
+    fileInput.addEventListener('change', () => {
+      for (const f of fileInput.files) uploadAudio(f);
+      fileInput.value = '';
+    });
+    const chat = form.parentElement;
+    chat.addEventListener('dragover', (e) => { e.preventDefault(); chat.classList.add('over'); });
+    chat.addEventListener('dragleave', (e) => { if (!chat.contains(e.relatedTarget)) chat.classList.remove('over'); });
+    chat.addEventListener('drop', (e) => {
+      e.preventDefault();
+      chat.classList.remove('over');
+      for (const f of e.dataTransfer.files) uploadAudio(f);
     });
 
-    // polling /api/state tidak perlu menggambar ulang chat
-    return { update() { } };
+    function uploadAudio(file) {
+      const item = { name: file.name, progress: 0, path: null, error: null };
+      pend().push(item);
+      paintChips();
+      const xhr = new XMLHttpRequest();
+      item.xhr = xhr;
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable) {
+          item.progress = e.loaded / e.total;
+          paintChips();
+        }
+      };
+      xhr.onload = () => {
+        let data = {};
+        try { data = JSON.parse(xhr.responseText); } catch { /* bukan JSON */ }
+        if (xhr.status === 201) item.path = data.path;
+        else if (xhr.status === 401) location.href = '/';
+        else item.error = data.error || `HTTP ${xhr.status}`;
+        item.xhr = null;
+        paintChips();
+      };
+      xhr.onerror = () => { item.error = 'Koneksi terputus'; item.xhr = null; paintChips(); };
+      xhr.open('POST', `/api/studio/sessions/${id}/upload?name=${encodeURIComponent(file.name)}`);
+      xhr.setRequestHeader('X-Hub', '1');
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.send(file);
+    }
+
+    function paintChips() {
+      const list = pend();
+      chips.replaceChildren(...list.map((a) => h('span', { class: `attach-chip${a.error ? ' err' : ''}${a.path ? ' ok' : ''}` },
+        '🎵 ', a.name,
+        a.error ? h('span', {}, ` · ${a.error}`) : a.path ? h('span', { class: 'muted' }, ' · siap') : h('span', { class: 'muted' }, ` · ${Math.round(a.progress * 100)}%`),
+        h('button', {
+          type: 'button',
+          class: 'chip-x',
+          title: 'Hapus lampiran',
+          onclick: () => {
+            a.xhr?.abort();
+            list.splice(list.indexOf(a), 1);
+            paintChips();
+          },
+        }, '✕'))));
+      paintComposer();
+    }
+
+    function paintComposer() {
+      const running = s?.status === 'running';
+      const uploading = pend().some((a) => !a.path && !a.error);
+      sendBtn.disabled = running || uploading || !s;
+      sendBtn.textContent = uploading ? 'Mengunggah…' : 'Kirim';
+      text.placeholder = running ? 'Claude sedang bekerja… kamu bisa menyiapkan pesan & audio berikutnya' : 'Balas, minta revisi, atau lampirkan audio…';
+    }
+
+    async function send() {
+      const ready = pend().filter((a) => a.path);
+      const msg = text.value.trim();
+      if (!msg && !ready.length) return text.focus();
+      sendBtn.disabled = true;
+      try {
+        const r = await api(`/api/studio/sessions/${id}/message`, { text: msg, attachments: ready.map((a) => a.path) });
+        text.value = '';
+        studio.drafts.delete(id);
+        studio.pending.set(id, pend().filter((a) => !a.path));
+        autoGrow();
+        paintChips();
+        apply(r.session, true);
+      } catch (err) {
+        notice(err.message, 'err');
+      } finally {
+        paintComposer();
+      }
+    }
+
+    // pesan tool berurutan digabung jadi satu baris "langkah"
+    function groupMessages(list) {
+      const out = [];
+      for (const m of list) {
+        const last = out[out.length - 1];
+        if (m.role === 'tool') {
+          if (last?.role === 'tools') last.items.push(m);
+          else out.push({ role: 'tools', id: `g${m.id}`, items: [m] });
+        } else out.push(m);
+      }
+      return out;
+    }
+
+    function preview(p) {
+      const f = s.files.find((x) => x.path === p);
+      if (!f || f.missing) return null;
+      const ext = extOf(p);
+      const url = fileUrl(p, f.mtime);
+      const label = h('div', { class: 'file-label' },
+        h('span', { class: 'clip' }, p),
+        h('a', { href: `${url}&download=1`, class: 'small' }, `Unduh · ${fmtSize(f.size)}`));
+      if (['mp4', 'mov', 'webm'].includes(ext)) {
+        return h('div', { class: 'file-prev video' }, h('video', { src: url, controls: true, preload: 'metadata', playsinline: true }), label);
+      }
+      if (['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext)) {
+        return h('div', { class: 'file-prev img' }, h('a', { href: url, target: '_blank', rel: 'noopener' }, h('img', { src: url, alt: baseName(p), loading: 'lazy' })), label);
+      }
+      if (['wav', 'mp3', 'm4a'].includes(ext)) {
+        return h('div', { class: 'file-prev audio' }, h('audio', { src: url, controls: true, preload: 'none' }), label);
+      }
+      // teks: tampil saat dibuka
+      const pre = h('pre', { class: 'log' }, 'memuat…');
+      const det = h('details', { class: 'file-prev text' }, h('summary', {}, `📄 ${baseName(p)}`), label, pre);
+      det.addEventListener('toggle', async () => {
+        if (!det.open) return;
+        const key = `${p}@${f.mtime}`;
+        if (!textCache.has(key)) {
+          const t = await api(fileUrl(p, f.mtime)).catch((e) => `Gagal: ${e.message}`);
+          textCache.set(key, typeof t === 'string' ? t : JSON.stringify(t, null, 2));
+        }
+        pre.textContent = textCache.get(key);
+      });
+      return det;
+    }
+
+    const mentioned = (t) => {
+      const out = [];
+      const re = /(?:contents|series|topics|briefs|inbox)\/[^\s`'"()<>*]+?\.(?:mp4|mov|webm|png|jpe?g|webp|gif|txt|md|json|srt|wav|mp3|m4a)(?=$|[\s`'"),.:;])/gi;
+      for (const m of String(t).matchAll(re)) if (!out.includes(m[0])) out.push(m[0]);
+      return out;
+    };
+
+    function paintMessage(m) {
+      if (m.role === 'tools') {
+        const lastItem = m.items[m.items.length - 1];
+        const errs = m.items.filter((x) => x.error).length;
+        const det = h('details', { class: 'tool-group', open: openGroups.has(m.id) || null },
+          h('summary', {}, h('span', { class: 'tool-ico' }, '🔧'),
+            h('span', { class: 'clip' }, `${m.items.length} langkah · ${lastItem.text}`),
+            errs ? h('span', { class: 'badge red' }, `${errs} gagal`) : null),
+          h('ol', {}, m.items.map((x) => h('li', { class: x.error ? 'err' : '' }, x.text, x.error ? h('div', { class: 'small' }, x.error) : null))));
+        det.addEventListener('toggle', () => (det.open ? openGroups.add(m.id) : openGroups.delete(m.id)));
+        return det;
+      }
+      if (m.role === 'system') return h('div', { class: `studio-sys${m.error ? ' err' : ''}` }, m.text);
+      if (m.role === 'user') {
+        return h('div', { class: 'agent-msg user' },
+          h('div', { class: 'agent-msg-role' }, h('span', {}, 'Kamu')),
+          h('div', { class: 'agent-msg-body' }, m.text),
+          m.attachments?.length ? h('div', { class: 'msg-attach' }, m.attachments.map((a) => h('span', { class: 'attach-chip ok' }, `🎵 ${baseName(a)}`))) : null);
+      }
+      const copy = h('button', { type: 'button', class: 'ghost small msg-copy', onclick: () => copyText(m.text, copy) }, 'Salin');
+      const previews = mentioned(m.text).map(preview).filter(Boolean);
+      return h('div', { class: 'agent-msg assistant' },
+        h('div', { class: 'agent-msg-role' }, h('span', {}, `${skillOf(s.skill).emoji} Claude`), copy),
+        h('div', { class: 'agent-msg-body' }, renderRich(m.text)),
+        previews.length ? h('div', { class: 'msg-files' }, previews) : null);
+    }
+
+    function paintHead() {
+      const k = skillOf(s.skill);
+      const running = s.status === 'running';
+      $('pageTitle').textContent = `${k.emoji} ${k.label}`;
+      head.replaceChildren(
+        h('div', { class: 'project-title' },
+          h('span', { class: 'agent-avatar' }, k.emoji),
+          h('div', { class: 'grow' },
+            h('b', { class: 'clip' }, s.title),
+            h('span', { class: 'muted small' }, `${k.label} · akun ${s.instanceId} · dibuat ${fmtDate(new Date(s.createdAt).toISOString())}${s.costUsd ? ` · $${s.costUsd.toFixed(2)}` : ''}`)),
+          sessionBadge(s)),
+        h('div', { class: 'actions' },
+          running
+            ? h('button', { class: 'small danger', onclick: stop }, '■ Hentikan')
+            : h('button', { class: 'ghost small danger', onclick: remove }, 'Hapus proyek')),
+      );
+      const need = k.audio?.length ? ['🎙️ Audio yang dibutuhkan: ', ...k.audio.flatMap((a, i) => [i ? ', ' : '', h('code', {}, a)]), ' · klik 📎 atau tarik file ke sini'] : [];
+      audioHint.replaceChildren(...need);
+    }
+
+    function paintFiles() {
+      const files = s.files.filter((f) => !f.missing);
+      filesBox.replaceChildren(
+        h('div', { class: 'card-head' }, h('b', {}, 'Berkas hasil'), h('span', { class: 'muted small' }, files.length)),
+        files.length
+          ? h('ul', { class: 'file-list' }, files.map((f) => h('li', {},
+            h('a', { href: fileUrl(f.path, f.mtime), target: '_blank', rel: 'noopener', title: f.path },
+              `${{ mp4: '🎬', mov: '🎬', webm: '🎬', png: '🖼️', jpg: '🖼️', jpeg: '🖼️', webp: '🖼️', wav: '🎵', mp3: '🎵', m4a: '🎵' }[extOf(f.path)] || '📄'} ${baseName(f.path)}`),
+            h('span', { class: 'muted small clip' }, `${f.path.split('/').slice(0, -1).join('/')} · ${fmtSize(f.size)}`))))
+          : h('p', { class: 'muted small' }, 'Naskah, lembar review, dan video yang disebut Claude akan muncul di sini.'),
+      );
+    }
+
+    function paintLive() {
+      const running = s.status === 'running';
+      live.hidden = !running;
+      clearInterval(tick);
+      if (!running) return;
+      const lastTool = [...s.messages].reverse().find((m) => m.role === 'tool');
+      const step = h('span', { class: 'muted small clip' });
+      const clock = h('b', { class: 'small' });
+      const upd = () => {
+        clock.textContent = fmtClock(Date.now() - (s.runStartedAt || Date.now()));
+        step.textContent = lastTool ? ` · ${lastTool.text}` : ' · menyiapkan…';
+      };
+      upd();
+      tick = setInterval(upd, 1000);
+      live.replaceChildren(h('div', { class: 'typing' }, h('i'), h('i'), h('i')), h('span', { class: 'small' }, 'Claude sedang bekerja '), clock, step);
+    }
+
+    function apply(next, forceScroll = false) {
+      if (!alive) return;
+      const first = !s;
+      s = next;
+      const last = s.messages[s.messages.length - 1];
+      const nextSig = `${s.status}|${s.messages.length}|${last?.id}|${last?.text?.length}|${last?.error || ''}|${s.files.map((f) => `${f.path}:${f.mtime}`).join(',')}`;
+      paintHead();
+      paintLive();
+      paintComposer();
+      if (nextSig !== sig) {
+        sig = nextSig;
+        const nearBottom = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 120;
+        // pertahankan video yang sedang diputar: jangan gambar ulang bila ada yang main
+        const playing = [...msgs.querySelectorAll('video,audio')].some((v) => !v.paused);
+        if (!playing || first) {
+          msgs.replaceChildren(...groupMessages(s.messages).map(paintMessage));
+          if (first || forceScroll || nearBottom) msgs.scrollTop = msgs.scrollHeight;
+        }
+        paintFiles();
+      }
+      schedule();
+    }
+
+    function schedule() {
+      clearTimeout(timer);
+      if (!alive) return;
+      timer = setTimeout(poll, s?.status === 'running' ? 2000 : 15000);
+    }
+
+    async function poll() {
+      if (!alive) return;
+      if (document.hidden) return schedule();
+      try {
+        apply((await api(`/api/studio/sessions/${id}`)).session);
+      } catch (err) {
+        if (/tidak ditemukan/i.test(err.message)) {
+          msgs.replaceChildren(h('div', { class: 'agent-empty' }, h('b', {}, 'Proyek tidak ditemukan'), h('a', { href: '#/agent' }, '← Semua proyek')));
+          return;
+        }
+        schedule();
+      }
+    }
+
+    async function stop() {
+      if (!confirm('Hentikan proses Claude sekarang? Pekerjaan yang sudah tersimpan tetap ada.')) return;
+      await api(`/api/studio/sessions/${id}/stop`, {}).catch((e) => notice(e.message, 'err'));
+      setTimeout(poll, 600);
+    }
+
+    async function remove() {
+      if (!confirm(`Hapus proyek "${s.title}" dari daftar? Riwayat chat dan audio di inbox ikut terhapus. File di contents/ TIDAK dihapus.`)) return;
+      try {
+        await api(`/api/studio/sessions/${id}/delete`, {});
+        notice('Proyek dihapus', 'ok');
+        location.hash = '#/agent';
+      } catch (err) {
+        notice(err.message, 'err');
+      }
+    }
+
+    Promise.all([loadStudioMeta().catch(() => null), api(`/api/studio/sessions/${id}`)])
+      .then(([, r]) => apply(r.session, true))
+      .catch((err) => msgs.replaceChildren(h('div', { class: 'agent-empty' }, h('b', {}, err.message), h('a', { href: '#/agent' }, '← Semua proyek'))));
+    paintChips();
+    requestAnimationFrame(autoGrow);
+
+    return {
+      update() { },
+      destroy() {
+        alive = false;
+        clearTimeout(timer);
+        clearInterval(tick);
+      },
+    };
   }
 
-  // ---------- submenu AI Agent ----------
+  // ---------- submenu AI Agent di sidebar: daftar skill ----------
   const agentNavLink = document.querySelector('.nav a[data-route="agent"]');
   let agentSubmenuEl = null;
 
-  async function refreshAgentInstances(autoSelect = false) {
-    try {
-      const data = await api('/api/agent/instances');
-      agentState.instances = data.instances || [];
-      if (autoSelect && !agentState.selectedInstance && agentState.instances.length > 0) {
-        agentState.selectedInstance = agentState.instances[0];
-      }
-      renderAgentSubmenu();
-    } catch (err) {
-      if (agentSubmenuEl) {
-        agentSubmenuEl.replaceChildren(h('span', { class: 'muted small' }, `Gagal: ${err.message}`));
-      }
-    }
-    const first = !agentState.loaded;
-    agentState.loaded = true;
-    if (first && route === 'agent') go();
-  }
-
-  function selectAgentRoom(instanceId) {
-    if (agentState.sending && instanceId !== agentState.selectedInstance
-      && !confirm('Masih menunggu balasan Claude. Pindah room? Balasannya tidak akan ditampilkan.')) return;
-    if (instanceId === agentState.selectedInstance) {
-      if (route !== 'agent') location.hash = '#/agent';
-      else closeSidebar();
-      return;
-    }
-    agentState.selectedInstance = instanceId;
-    agentState.sending = false;
-    agentState.draft = '';
-    agentState.sessionId = null;
-    agentState.messages = [];
-    renderAgentSubmenu();
-    if (location.hash.replace(/^#\/?/, '').split('/')[0] !== 'agent') {
-      location.hash = '#/agent';
-    } else if (route === 'agent') {
-      go();
-    }
-  }
-
   function renderAgentSubmenu() {
     if (!agentSubmenuEl) return;
-    if (!agentState.instances.length) {
-      agentSubmenuEl.replaceChildren(h('span', { class: 'muted small' }, 'Belum ada instance di ~/claude-instances'));
+    const hash = location.hash;
+    const running = studio.sessions.filter((x) => x.status === 'running').length;
+    if (!studio.meta) {
+      agentSubmenuEl.replaceChildren(h('span', { class: 'muted small' }, 'Memuat skill…'));
       return;
     }
     agentSubmenuEl.replaceChildren(
-      ...agentState.instances.map((inst) =>
-        h(
-          'button',
-          {
-            type: 'button',
-            class: `agent-room-item${inst === agentState.selectedInstance ? ' active' : ''}`,
-            onclick: () => selectAgentRoom(inst),
-            title: inst,
-          },
-          `# ${inst}`,
-        ),
-      ),
+      ...studio.meta.skills.map((k) => h('a', {
+        class: `agent-room-item${hash === `#/agent/new/${k.id}` ? ' active' : ''}`,
+        href: `#/agent/new/${k.id}`,
+        title: k.blurb,
+      }, `${k.emoji} ${k.label}`)),
+      h('a', { class: `agent-room-item${hash === '#/agent' || hash.startsWith('#/agent/p/') ? ' active' : ''}`, href: '#/agent' },
+        '📁 Semua proyek', running ? h('span', { class: 'nav-badge' }, running) : null),
     );
   }
 
   if (agentNavLink) {
-    agentSubmenuEl = h('div', { class: 'agent-submenu' }, h('span', { class: 'muted small' }, 'Memuat room…'));
+    agentSubmenuEl = h('div', { class: 'agent-submenu' }, h('span', { class: 'muted small' }, 'Memuat skill…'));
     agentNavLink.insertAdjacentElement('afterend', agentSubmenuEl);
-    refreshAgentInstances(true);
+    loadStudioMeta().catch((err) => agentSubmenuEl.replaceChildren(h('span', { class: 'muted small' }, `Studio: ${err.message}`)));
+    loadStudioSessions().catch(() => { });
   }
 
   // ---------- router & polling ----------
   function go() {
-    const name = (location.hash.replace(/^#\/?/, '') || 'dashboard').split('/')[0];
+    const [name, ...args] = (location.hash.replace(/^#\/?/, '') || 'dashboard').split('/').map(decodeURIComponent);
     route = ROUTES[name] ? name : 'dashboard';
-    for (const a of document.querySelectorAll('.nav a')) a.classList.toggle('on', a.dataset.route === route);
+    for (const a of document.querySelectorAll('.nav > a')) a.classList.toggle('on', a.dataset.route === route);
+    renderAgentSubmenu();
     $('pageTitle').textContent = ROUTES[route].title;
     document.title = `${ROUTES[route].title} · Render Hub`;
     closeSidebar();
+    page?.destroy?.();
+    page = null;
     const view = $('view');
     view.replaceChildren();
+    view.dataset.route = route;
     if (!state) return;
-    page = ROUTES[route].build(view);
-    view.scrollTop = 0;
+    page = ROUTES[route].build(view, args);
+    window.scrollTo(0, 0);
   }
 
   async function refresh(force = false) {

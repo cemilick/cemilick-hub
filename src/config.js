@@ -1,3 +1,6 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
 function required(name) {
   const value = process.env[name]?.trim();
   if (!value) throw new Error(`Env ${name} wajib diisi (lihat .env.example)`);
@@ -65,6 +68,16 @@ export const config = {
     ffmpeg: process.env.FFMPEG_PATH?.trim() || 'ffmpeg',
     ffprobe: process.env.FFPROBE_PATH?.trim() || 'ffprobe',
     fps: number('RENDER_FPS', 30),
+  },
+  studio: {
+    // Root proyek FBPRO di server (berisi .claude/skills, topics, contents)
+    dir: process.env.STUDIO_DIR?.trim() || join(homedir(), 'projects', 'FBPRO'),
+    // Nama folder instance di ~/claude-instances; kosong = instance pertama
+    instance: process.env.STUDIO_INSTANCE?.trim() || '',
+    model: process.env.STUDIO_MODEL?.trim() || '',
+    maxRunning: number('STUDIO_MAX_RUNNING', 2),
+    timeoutMin: number('STUDIO_TIMEOUT_MIN', 90),
+    maxUploadMb: number('STUDIO_MAX_UPLOAD_MB', 300),
   },
   schedule: {
     timezone: process.env.TZ_NAME?.trim() || 'Asia/Jakarta',

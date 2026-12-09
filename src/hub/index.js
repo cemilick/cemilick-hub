@@ -6,6 +6,7 @@ import { createArchiver } from './archiver.js';
 import { startRenderWorker } from './renderer.js';
 import { startHubServer } from './server.js';
 import { driveConfigured } from './gdrive.js';
+import { createStudio } from './studio.js';
 
 export const HUB_COMMANDS = [
   { command: 'token', description: 'Token login Render Hub hari ini' },
@@ -56,6 +57,25 @@ export function createHub(store) {
     },
   });
 
+  // Studio AI Agent: proyek video lewat skill Claude Code di folder FBPRO server.
+  const studio = createStudio({
+    root: config.studio.dir,
+    dataDir: `${config.hub.dir}/studio`,
+    instance: config.studio.instance,
+    model: config.studio.model,
+    maxRunning: config.studio.maxRunning,
+    timeoutMs: config.studio.timeoutMin * 60_000,
+    onFinish: (s, info) => {
+      // proses singkat tidak perlu notifikasi; user biasanya masih menatap layar
+      if (info.durationMs < 60_000 && info.ok) return;
+      if (info.stopped) return;
+      const files = info.newFiles.length ? `\nFile: ${info.newFiles.slice(0, 4).join(', ')}` : '';
+      tg(info.ok
+        ? `🤖 Studio "${s.title}": Claude selesai membalas.${files}\nBuka Render Hub → AI Agent.`
+        : `⚠️ Studio "${s.title}" berhenti: ${String(info.error).slice(0, 300)}`);
+    },
+  });
+
   const schedulerHooks = {
     onPosted(item, videoId) {
       if (item.render_job_id) hubStore.setPosted(item.render_job_id, videoId);
@@ -94,13 +114,14 @@ export function createHub(store) {
     if (!notifyChatId) console.warn('[hub] ALLOWED_CHAT_IDS kosong: token & notifikasi Render Hub tidak bisa dikirim.');
     auth.checkRotation();
     rotationTimer = setInterval(() => auth.checkRotation(), 30_000);
-    server = startHubServer({ hubStore, store, auth, worker, archiver, publisher: scheduler, notifyChatId, tg });
+    server = startHubServer({ hubStore, store, auth, worker, archiver, studio, publisher: scheduler, notifyChatId, tg });
   }
 
   function stop() {
     clearInterval(rotationTimer);
     worker.stop();
     archiver.stop();
+    studio.stopAll();
     server?.close();
   }
 
