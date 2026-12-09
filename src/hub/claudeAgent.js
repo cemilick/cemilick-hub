@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -7,18 +7,47 @@ import { randomUUID } from 'node:crypto';
 const INSTANCES_ROOT = join(process.env.CLAUDE_INSTANCES_ROOT || homedir(), 'claude-instances');
 const sessions = new Map();
 
-function stripAnsi(str) {
+function ensureWorkspaceTrusted(configDir, workDir) {
+    const cfgFile = join(configDir, '.claude.json');
+    let data = {};
+    if (existsSync(cfgFile)) {
+        try {
+            data = JSON.parse(readFileSync(cfgFile, 'utf8'));
+        } catch {
+            data = {};
+        }
+    }
+    data.projects = data.projects || {};
+    if (!data.projects[workDir]?.hasTrustDialogAccepted) {
+        data.projects[workDir] = {
+            ...(data.projects[workDir] || {}),
+            hasTrustDialogAccepted: true,
+            hasCompletedProjectOnboarding: true,
+        };
+        writeFileSync(cfgFile, JSON.stringify(data, null, 2) + '\n');
+    }
+}
+
+function stripAnsiAndTui(str) {
     return str
         .replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '')
         .replace(/\x1B\][^\x07]*(\x07|\x1B\\)/g, '')
-        .replace(/\r/g, '');
+        .replace(/\x1B[78=>()AB012]/g, '')
+        .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+        .replace(/\r/g, '\n')
+        .split('\n')
+        .map((l) => l.trimEnd())
+        .filter((l, idx, arr) => l.trim() !== '' && l !== arr[idx - 1])
+        .join('\n');
 }
 
 function runInteractiveSlashCommand({ configDir, slashCmd, cwd }) {
     return new Promise((resolve, reject) => {
         const workDir = cwd && existsSync(cwd) && statSync(cwd).isDirectory() ? cwd : process.cwd();
-        // Kirim slash command lalu keluar (/exit) setelah jeda singkat di dalam PTY
-        const shellCmd = `{ sleep 2; printf '%s\\r' "${slashCmd.replace(/"/g, '\\"')}"; sleep 3; printf '/exit\\r'; } | script -qefc "claude" /dev/null`;
+        ensureWorkspaceTrusted(configDir, workDir);
+
+        const escaped = slashCmd.replace(/'/g, `'\\''`);
+        const shellCmd = `{ sleep 2; printf '%s\\r' '${escaped}'; sleep 3; printf '\\x1b/exit\\r'; } | script -qefc "claude" /dev/null`;
 
         const child = spawn('bash', ['-lc', shellCmd], {
             cwd: workDir,
@@ -47,7 +76,7 @@ function runInteractiveSlashCommand({ configDir, slashCmd, cwd }) {
 
         child.on('close', () => {
             clearTimeout(timer);
-            const clean = stripAnsi(stdout).trim();
+            const clean = stripAnsiAndTui(stdout).trim();
             resolve(clean || `(Tidak ada output untuk ${slashCmd})`);
         });
     });
@@ -88,6 +117,8 @@ function buildPrompt(history, message, systemContext) {
 function runClaude({ configDir, prompt, cwd }) {
     return new Promise((resolve, reject) => {
         const workDir = cwd && existsSync(cwd) && statSync(cwd).isDirectory() ? cwd : process.cwd();
+        ensureWorkspaceTrusted(configDir, workDir);
+
         const child = spawn('claude', ['-p', prompt], {
             cwd: workDir,
             env: {
@@ -137,13 +168,12 @@ export async function chatWithInstance({ instanceId, message, sessionId, systemC
         sess.systemContext = String(systemContext);
     }
 
-    const prompt = buildPrompt(sess.messages, String(message), sess.systemContext);
     const trimmed = String(message).trim();
     const reply = trimmed.startsWith('/')
         ? await runInteractiveSlashCommand({ configDir, slashCmd: trimmed, cwd: workingDir })
         : await runClaude({ configDir, prompt: buildPrompt(sess.messages, trimmed, sess.systemContext), cwd: workingDir });
 
-    sess.messages.push({ role: 'user', content: String(message).trim(), at: Date.now() });
+    sess.messages.push({ role: 'user', content: trimmed, at: Date.now() });
     sess.messages.push({ role: 'assistant', content: reply, at: Date.now() });
     sessions.set(activeSessionId, sess);
 
