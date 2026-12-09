@@ -68,6 +68,9 @@ function serveProject(root) {
 }
 
 function glArgs() {
+  // Override manual hasil `npm run gpu:check`, mis. RENDER_CHROME_ARGS=--use-gl=angle --use-angle=gl-egl
+  const custom = process.env.RENDER_CHROME_ARGS?.trim();
+  if (custom) return custom.split(/\s+/);
   if (config.hub.gl === 'swiftshader') return ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'];
   const angle = process.platform === 'linux' ? 'gl' : 'default';
   return ['--enable-gpu', '--ignore-gpu-blocklist', `--use-angle=${angle}`];

@@ -17,7 +17,8 @@
     "fb:login": "node --env-file=.env scripts/fb-login.js",
     "hub:pack": "node --env-file-if-exists=.env scripts/hub-pack.js",
     "google:login": "node --env-file=.env scripts/google-login.js",
-    "drive:test": "node --env-file=.env scripts/drive-check.js"
+    "drive:test": "node --env-file=.env scripts/drive-check.js",
+    "gpu:check": "node scripts/gpu-check.js"
   },
   "dependencies": {
     "@fontsource/poppins": "5.1.0",
