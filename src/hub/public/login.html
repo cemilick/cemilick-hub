@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Render Hub · Login</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body class="login">
+<main class="login-box">
+  <h1>Render Hub</h1>
+  <p class="muted">Masukkan token akses hari ini. Token dikirim bot Telegram setiap pukul 00:00 WIB, atau kirim <code>/token</code> ke bot.</p>
+  <p id="err" class="err" hidden></p>
+  <form method="post" action="/login" autocomplete="off">
+    <input name="token" type="password" placeholder="Token akses" required maxlength="200" autofocus spellcheck="false">
+    <button type="submit" class="primary">Masuk</button>
+  </form>
+  <p class="muted small">Sesi berlaku 7 hari di browser ini.</p>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

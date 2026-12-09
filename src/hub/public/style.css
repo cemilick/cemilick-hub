@@ -1,0 +1,76 @@
+:root {
+  --bg: #0d1714; --panel: #14231e; --line: #22382f; --text: #e8f1ec; --muted: #8aa398;
+  --green: #21a47e; --yellow: #e6b422; --red: #e0574b; --blue: #4a90d9;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); }
+a { color: #6fd3b0; }
+code { background: #0a120f; padding: 1px 5px; border-radius: 4px; }
+.muted { color: var(--muted); }
+.small { font-size: 13px; }
+.err { color: var(--red); }
+h1 { font-size: 20px; margin: 0; }
+h2 { font-size: 16px; margin: 0 0 2px; }
+
+button {
+  font: inherit; font-size: 14px; cursor: pointer; border-radius: 8px; padding: 8px 14px;
+  border: 1px solid var(--line); background: #1c3029; color: var(--text);
+}
+button:hover { border-color: var(--green); }
+button.primary { background: var(--green); border-color: var(--green); color: #04130d; font-weight: 600; }
+button.ghost { background: transparent; }
+button.danger { color: var(--red); }
+button.small { padding: 5px 10px; font-size: 12px; }
+button.link { background: none; border: 0; padding: 0; color: #6fd3b0; text-decoration: underline; }
+input, textarea {
+  font: inherit; width: 100%; padding: 10px 12px; border-radius: 8px;
+  border: 1px solid var(--line); background: #0a120f; color: var(--text);
+}
+textarea { resize: vertical; font-size: 13px; }
+textarea:disabled { opacity: .7; }
+
+/* login */
+body.login { display: grid; place-items: center; min-height: 100vh; padding: 16px; }
+.login-box { width: 100%; max-width: 380px; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 28px; }
+.login-box form { display: grid; gap: 10px; margin: 16px 0 8px; }
+
+/* app */
+header {
+  display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between; align-items: center;
+  padding: 14px 20px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 2;
+}
+.head-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.head-actions form { margin: 0; }
+.drop {
+  margin: 18px 20px; padding: 18px; border: 2px dashed var(--line); border-radius: 14px; text-align: center;
+}
+.drop p { margin: 4px 0; }
+.drop.over { border-color: var(--green); background: #12261f; }
+.bar { height: 8px; background: #0a120f; border-radius: 6px; overflow: hidden; margin: 8px 0 4px; }
+.bar > div { height: 100%; width: 0; background: var(--green); transition: width .4s; }
+.notice { margin: 0 20px 12px; padding: 10px 14px; border-radius: 8px; background: #1c3029; }
+.notice.ok { border-left: 4px solid var(--green); }
+.notice.err { border-left: 4px solid var(--red); }
+#jobs { display: grid; gap: 14px; padding: 0 20px 40px; }
+.empty { text-align: center; padding: 30px; }
+.job { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px; }
+.job-head { display: flex; justify-content: space-between; gap: 10px; align-items: flex-start; margin-bottom: 12px; }
+.job-body { display: grid; grid-template-columns: 220px 1fr; gap: 16px; }
+.job-body:not(:has(video)) { grid-template-columns: 1fr; }
+video { width: 220px; aspect-ratio: 9 / 16; background: #000; border-radius: 10px; }
+.job-side { display: grid; gap: 6px; align-content: start; }
+.job-side p { margin: 0; }
+.job-side > button { justify-self: start; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.badge { font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px; white-space: nowrap; }
+.badge.green { background: #173d30; color: #6fe0b4; }
+.badge.yellow { background: #3d3415; color: #f1cf5c; }
+.badge.red { background: #44201c; color: #ff8a7e; }
+.badge.blue { background: #18304a; color: #8cc0f5; }
+.badge.gray { background: #262e2b; color: #a9b8b1; }
+.log { max-height: 260px; overflow: auto; background: #0a120f; padding: 10px; border-radius: 8px; font-size: 12px; white-space: pre-wrap; margin: 12px 0 0; }
+@media (max-width: 640px) {
+  .job-body { grid-template-columns: 1fr; }
+  video { width: 100%; max-width: 320px; margin: 0 auto; display: block; }
+}

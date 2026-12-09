@@ -1,0 +1,30 @@
+{
+  "name": "bot-telegram",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Bot Telegram + Render Hub: render 1080p, antrean publish Reels Facebook Page, arsip Google Drive, chat AI via Groq",
+  "type": "module",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node --env-file=.env src/index.js",
+    "dev": "node --env-file=.env --watch src/index.js",
+    "test": "node --test",
+    "fb:token": "node --env-file=.env scripts/fb-token.js",
+    "fb:upload": "node --env-file=.env scripts/upload-reel.js",
+    "fb:login": "node --env-file=.env scripts/fb-login.js",
+    "hub:pack": "node --env-file-if-exists=.env scripts/hub-pack.js",
+    "google:login": "node --env-file=.env scripts/google-login.js",
+    "drive:test": "node --env-file=.env scripts/drive-check.js"
+  },
+  "dependencies": {
+    "@fontsource/poppins": "5.1.0",
+    "adm-zip": "0.5.16",
+    "google-auth-library": "^11.3.4",
+    "grammy": "^1.48.0",
+    "playwright": "1.49.1",
+    "three": "0.169.0"
+  }
+}

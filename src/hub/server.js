@@ -1,0 +1,345 @@
+import { createServer } from 'node:http';
+import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { join, resolve } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { fileURLToPath } from 'node:url';
+import { config } from '../config.js';
+import { todayIn, formatTanggal } from '../time.js';
+import { COOKIE_NAME, parseCookies } from './auth.js';
+import { BundleError, extractBundle } from './bundle.js';
+import { driveConfigured } from './gdrive.js';
+
+const PUBLIC = fileURLToPath(new URL('./public/', import.meta.url));
+const STATIC = {
+  '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+  '/style.css': ['style.css', 'text/css; charset=utf-8'],
+};
+const SECURITY_HEADERS = {
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; " +
+    "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'same-origin', // no-referrer membuat Chrome mengirim Origin: null pada form POST
+  'Cross-Origin-Opener-Policy': 'same-origin',
+};
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/**
+ * Web Render Hub.
+ * deps: { hubStore, store, auth, worker, archiver, publisher, notifyChatId, tg(text) }
+ */
+export function startHubServer(deps) {
+  const { hubStore, store, auth, worker, archiver, publisher, notifyChatId, tg } = deps;
+  const tz = config.schedule.timezone;
+  const jobsRoot = resolve(config.hub.dir, 'jobs');
+  const incoming = resolve(config.hub.dir, 'incoming');
+  mkdirSync(jobsRoot, { recursive: true });
+  mkdirSync(incoming, { recursive: true });
+  const page = (name) => readFileSync(join(PUBLIC, name));
+
+  const clientIp = (req) =>
+    (config.hub.trustCloudflare && req.headers['cf-connecting-ip']) || req.socket.remoteAddress || '?';
+
+  function send(res, status, body, headers = {}) {
+    res.writeHead(status, { ...SECURITY_HEADERS, 'Cache-Control': 'no-store', ...headers });
+    res.end(body);
+  }
+  const json = (res, status, obj) => send(res, status, JSON.stringify(obj), { 'Content-Type': 'application/json; charset=utf-8' });
+  const redirect = (res, to, headers = {}) => send(res, 303, '', { Location: to, ...headers });
+
+  function cookie(value, maxAge) {
+    return `${COOKIE_NAME}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${config.hub.secureCookie ? '; Secure' : ''}`;
+  }
+
+  // Tolak request lintas situs untuk aksi yang mengubah data (tambahan dari SameSite=Strict).
+  function sameOrigin(req) {
+    const origin = req.headers.origin;
+    if (!origin) return req.headers['x-hub'] === '1';
+    try {
+      return new URL(origin).host === req.headers.host;
+    } catch {
+      return false;
+    }
+  }
+
+  async function readBody(req, limit) {
+    const chunks = [];
+    let size = 0;
+    for await (const c of req) {
+      size += c.length;
+      if (size > limit) throw new HttpError(413, 'Body terlalu besar');
+      chunks.push(c);
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  }
+
+  function jobView(j) {
+    let queueStatus = j.queue_status;
+    if (j.queue_id && !queueStatus) {
+      hubStore.setQueue(j.id, null); // item antrean dihapus lewat /hapus
+      queueStatus = null;
+    }
+    return {
+      id: j.id,
+      slug: j.slug,
+      title: j.title,
+      caption: j.caption,
+      status: j.status,
+      progress: j.progress,
+      eta: j.eta_sec,
+      error: j.error,
+      bytes: j.video_bytes,
+      duration: j.duration,
+      createdAt: j.created_at,
+      renderedAt: j.rendered_at,
+      queueId: queueStatus ? j.queue_id : null,
+      queueStatus,
+      queueError: j.queue_error,
+      scheduledDate: j.scheduled_date,
+      scheduledLabel: j.scheduled_date ? formatTanggal(j.scheduled_date) : null,
+      postedAt: j.posted_at,
+      fbVideoId: j.fb_video_id,
+      archiveStatus: j.archive_status,
+      archiveError: j.archive_error,
+      archivedAt: j.archived_at,
+      driveUrl: j.drive_folder_url,
+      hasVideo: Boolean(j.video_path && j.archive_status !== 'ARCHIVED' && existsSync(j.video_path)),
+    };
+  }
+
+  function getJobOr404(id) {
+    const j = hubStore.getJob(id);
+    if (!j) throw new HttpError(404, 'Job tidak ditemukan');
+    return j;
+  }
+
+  function requireRendered(j) {
+    if (j.status !== 'RENDERED' || !j.video_path || !existsSync(j.video_path)) throw new HttpError(409, 'Video belum selesai dirender');
+    if (j.posted_at) throw new HttpError(409, 'Video ini sudah tayang');
+  }
+
+  async function handleUpload(req, res) {
+    const limit = config.hub.maxUploadMb * 1024 * 1024;
+    if (Number(req.headers['content-length'] || 0) > limit) throw new HttpError(413, `Zip maksimal ${config.hub.maxUploadMb} MB`);
+    const name = randomBytes(8).toString('hex');
+    const zipTmp = join(incoming, `${name}.zip`);
+    const dir = join(jobsRoot, `${Date.now()}-${name}`);
+    let size = 0;
+    try {
+      await pipeline(
+        req,
+        async function* (src) {
+          for await (const c of src) {
+            size += c.length;
+            if (size > limit) throw new HttpError(413, `Zip maksimal ${config.hub.maxUploadMb} MB`);
+            yield c;
+          }
+        },
+        createWriteStream(zipTmp),
+      );
+      if (size === 0) throw new HttpError(400, 'File kosong');
+      mkdirSync(dir, { recursive: true });
+      const manifest = extractBundle(zipTmp, dir);
+      renameSync(zipTmp, join(dir, 'bundle.zip'));
+      const job = hubStore.createJob({ ...manifest, dir });
+      worker.kick();
+      json(res, 201, { job: jobView(hubStore.getJob(job.id)) });
+    } catch (err) {
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+      if (err instanceof BundleError) throw new HttpError(400, err.message);
+      throw err;
+    } finally {
+      await rm(zipTmp, { force: true }).catch(() => {});
+    }
+  }
+
+  function serveVideo(req, res, j) {
+    if (!j.video_path || !existsSync(j.video_path)) throw new HttpError(404, 'Video tidak ada di server');
+    const size = statSync(j.video_path).size;
+    const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+    const base = { ...SECURITY_HEADERS, 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes', 'Cache-Control': 'private, max-age=300' };
+    if (range && (range[1] || range[2])) {
+      let start = range[1] ? Number(range[1]) : size - Number(range[2]);
+      let end = range[1] && range[2] ? Number(range[2]) : size - 1;
+      start = Math.max(0, start);
+      end = Math.min(end, size - 1);
+      if (start > end) {
+        res.writeHead(416, { ...base, 'Content-Range': `bytes */${size}` });
+        return res.end();
+      }
+      res.writeHead(206, { ...base, 'Content-Range': `bytes ${start}-${end}/${size}`, 'Content-Length': end - start + 1 });
+      return createReadStream(j.video_path, { start, end }).pipe(res);
+    }
+    res.writeHead(200, { ...base, 'Content-Length': size });
+    createReadStream(j.video_path).pipe(res);
+  }
+
+  async function jobAction(req, res, id, action) {
+    const j = getJobOr404(id);
+    const body = req.method === 'POST' ? JSON.parse((await readBody(req, 64 * 1024)) || '{}') : {};
+    const today = todayIn(tz);
+
+    switch (action) {
+      case 'render': {
+        if (!hubStore.requeue(id)) throw new HttpError(409, 'Job tidak bisa dirender ulang (sedang antre/render, atau sudah dijadwalkan/tayang)');
+        worker.kick();
+        return json(res, 200, { ok: true });
+      }
+      case 'cancel': {
+        if (!worker.cancel(id)) throw new HttpError(409, 'Job tidak sedang antre/render');
+        return json(res, 200, { ok: true });
+      }
+      case 'caption': {
+        if (j.queue_status || j.posted_at) throw new HttpError(409, 'Caption tidak bisa diubah setelah dijadwalkan/tayang');
+        const caption = String(body.caption ?? '').slice(0, 5000);
+        hubStore.setCaption(id, caption);
+        return json(res, 200, { ok: true });
+      }
+      case 'publish': {
+        requireRendered(j);
+        if (store.postedOn(today) && !body.force) {
+          return json(res, 409, { error: 'Hari ini sudah ada video yang tayang.', needForce: true });
+        }
+        let started;
+        try {
+          started = publisher.publishNow({ chatId: notifyChatId, caption: j.caption, localPath: j.video_path, renderJobId: id });
+        } catch (err) {
+          throw new HttpError(409, err.message);
+        }
+        hubStore.setQueue(id, started.item.id);
+        started.done.catch((e) => console.error('[hub] publish error:', e.message));
+        return json(res, 202, { ok: true, queueId: started.item.id });
+      }
+      case 'queue': {
+        requireRendered(j);
+        const existing = store.activeForJob(id);
+        if (existing) throw new HttpError(409, `Sudah ada di antrean #${existing.id} (${existing.status})`);
+        const { id: queueId, scheduledDate } = store.enqueue(
+          { chatId: notifyChatId, caption: j.caption, localPath: j.video_path, renderJobId: id },
+          today,
+        );
+        hubStore.setQueue(id, queueId);
+        return json(res, 200, { ok: true, queueId, scheduledDate, label: formatTanggal(scheduledDate), time: config.schedule.publishTime });
+      }
+      case 'unqueue': {
+        if (!j.queue_id || !store.deleteItem(j.queue_id)) throw new HttpError(409, 'Item antrean tidak bisa dibatalkan (sedang diproses/sudah tayang)');
+        hubStore.setQueue(id, null);
+        return json(res, 200, { ok: true });
+      }
+      case 'archive': {
+        if (!j.posted_at) throw new HttpError(409, 'Arsip hanya untuk video yang sudah tayang');
+        if (!driveConfigured()) throw new HttpError(409, 'Google Drive belum dihubungkan (npm run google:login)');
+        archiver.archive(id).catch(() => {});
+        return json(res, 202, { ok: true });
+      }
+      case 'delete': {
+        if (j.status === 'RENDERING' || j.status === 'QUEUED') throw new HttpError(409, 'Batalkan render dulu');
+        if (j.queue_status || j.posted_at) throw new HttpError(409, 'Video yang sudah dijadwalkan/tayang tidak bisa dihapus (gunakan arsip)');
+        if (!hubStore.deleteJob(id)) throw new HttpError(409, 'Job tidak bisa dihapus');
+        await rm(j.dir, { recursive: true, force: true });
+        return json(res, 200, { ok: true });
+      }
+      default:
+        throw new HttpError(404, 'Aksi tidak dikenal');
+    }
+  }
+
+  async function route(req, res) {
+    const url = new URL(req.url, 'http://hub');
+    const path = url.pathname;
+    const sid = parseCookies(req.headers.cookie)[COOKIE_NAME];
+    const session = auth.session(sid);
+
+    if (req.method === 'GET' && STATIC[path]) {
+      const [file, type] = STATIC[path];
+      return send(res, 200, page(file), { 'Content-Type': type, 'Cache-Control': 'no-cache' });
+    }
+
+    if (req.method === 'GET' && path === '/') {
+      return send(res, 200, page(session ? 'index.html' : 'login.html'), { 'Content-Type': 'text/html; charset=utf-8' });
+    }
+
+    if (req.method === 'POST' && path === '/login') {
+      if (!sameOrigin(req)) throw new HttpError(403, 'Origin tidak valid');
+      const form = new URLSearchParams(await readBody(req, 4096));
+      const ip = clientIp(req);
+      const ua = req.headers['user-agent'];
+      const r = auth.login(form.get('token') ?? '', { ip, ua });
+      if (!r.ok) {
+        if (r.reason === 'blocked') console.warn(`[hub] login diblokir sementara untuk ${ip}`);
+        return redirect(res, `/?e=${r.reason}`);
+      }
+      tg(`🔐 Login baru ke Render Hub\nIP: ${ip}\nBrowser: ${String(ua ?? '-').slice(0, 150)}\n\nBukan kamu? Buka Render Hub → "Logout semua sesi", atau kirim /logoutall`);
+      return redirect(res, '/', { 'Set-Cookie': cookie(r.sid, config.hub.sessionDays * 86400) });
+    }
+
+    if (req.method === 'POST' && path === '/logout') {
+      if (!sameOrigin(req)) throw new HttpError(403, 'Origin tidak valid');
+      auth.logout(sid);
+      return redirect(res, '/', { 'Set-Cookie': cookie('', 0) });
+    }
+
+    // ---- semua di bawah ini butuh sesi ----
+    if (!session) throw new HttpError(401, 'Sesi habis, silakan login lagi');
+    if (req.method !== 'GET' && !sameOrigin(req)) throw new HttpError(403, 'Origin tidak valid');
+
+    if (req.method === 'GET' && path === '/api/state') {
+      return json(res, 200, {
+        jobs: hubStore.listJobs().map(jobView),
+        rendering: worker.currentId(),
+        drive: driveConfigured(),
+        postedToday: store.postedOn(todayIn(tz)),
+        publishTime: config.schedule.publishTime,
+        archiveAfterDays: config.hub.archiveAfterDays,
+        session: { expiresAt: session.expires_at, createdAt: session.created_at },
+      });
+    }
+    if (req.method === 'POST' && path === '/api/upload') return handleUpload(req, res);
+    if (req.method === 'POST' && path === '/api/logout-all') {
+      const n = auth.logoutAll();
+      tg(`🔒 Semua sesi Render Hub (${n}) sudah dikeluarkan.`);
+      return send(res, 200, '{"ok":true}', { 'Content-Type': 'application/json; charset=utf-8', 'Set-Cookie': cookie('', 0) });
+    }
+
+    let m = /^\/media\/(\d+)\.mp4$/.exec(path);
+    if (m && req.method === 'GET') return serveVideo(req, res, getJobOr404(Number(m[1])));
+
+    m = /^\/api\/jobs\/(\d+)\/log$/.exec(path);
+    if (m && req.method === 'GET') {
+      const j = getJobOr404(Number(m[1]));
+      const file = join(j.dir, 'render.log');
+      const text = existsSync(file) ? readFileSync(file, 'utf8').slice(-20000) : '(belum ada log)';
+      return send(res, 200, text, { 'Content-Type': 'text/plain; charset=utf-8' });
+    }
+
+    m = /^\/api\/jobs\/(\d+)\/(render|cancel|caption|publish|queue|unqueue|archive|delete)$/.exec(path);
+    if (m && req.method === 'POST') return jobAction(req, res, Number(m[1]), m[2]);
+
+    throw new HttpError(404, 'Tidak ditemukan');
+  }
+
+  const server = createServer((req, res) => {
+    route(req, res).catch((err) => {
+      const status = err.status || (err instanceof SyntaxError ? 400 : 500);
+      if (status >= 500) console.error('[hub]', err);
+      if (res.headersSent) return res.destroy();
+      if (status === 401 && !req.url.startsWith('/api/') && !req.url.startsWith('/media/')) return redirect(res, '/');
+      json(res, status, { error: status >= 500 ? 'Kesalahan server' : err.message });
+    });
+  });
+  server.requestTimeout = 0; // upload zip besar lewat koneksi lambat
+  server.headersTimeout = 60_000;
+  server.listen(config.hub.port, config.hub.host, () =>
+    console.log(`[hub] Render Hub berjalan di http://${config.hub.host}:${config.hub.port}`),
+  );
+  return server;
+}

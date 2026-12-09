@@ -1,0 +1,26 @@
+# Jalankan di home server:  docker compose up -d --build
+# Render Hub hanya dibuka ke 127.0.0.1:8080 -> diteruskan ke internet lewat Cloudflare Tunnel.
+services:
+  bot:
+    build: .
+    container_name: cemilick-bot
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      HUB_HOST: 0.0.0.0          # di dalam container; port di host tetap hanya 127.0.0.1
+      DB_PATH: /app/data/bot.db
+      HUB_DIR: /app/data/hub
+      TMP_DIR: /app/data/tmp
+      TZ: Asia/Jakarta
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./data:/app/data
+    # iGPU Intel untuk WebGL (dan VA-API bila RENDER_ENCODER=vaapi)
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${RENDER_GID:?isi RENDER_GID di .env (getent group render | cut -d: -f3)}"
+    shm_size: "1gb"              # Chromium butuh /dev/shm besar
+    cpus: 3.0                    # sisakan 1 thread untuk n8n & sistem
+    mem_limit: 6g

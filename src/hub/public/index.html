@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Render Hub</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body class="app">
+<header>
+  <h1>Render Hub <span class="muted small">Cemilick.dev</span></h1>
+  <div class="head-actions">
+    <span id="session" class="muted small"></span>
+    <form method="post" action="/logout"><button class="ghost">Logout</button></form>
+    <button id="logoutAll" class="ghost danger">Logout semua sesi</button>
+  </div>
+</header>
+
+<section id="drop" class="drop">
+  <input id="file" type="file" accept=".zip" hidden>
+  <p><b>Tarik file zip ke sini</b> atau <button id="pick" class="link">pilih file</button></p>
+  <p class="muted small">Zip dibuat di laptop dengan <code>npm run hub:pack -- &lt;slug&gt;</code>. Render 1080×1920, satu per satu sesuai antrean.</p>
+  <div id="upbar" class="bar" hidden><div></div></div>
+  <p id="upmsg" class="small"></p>
+</section>
+
+<p id="notice" class="notice" hidden></p>
+<section id="jobs"></section>
+<script src="/app.js"></script>
+</body>
+</html>
