@@ -3,22 +3,37 @@
 // ---------- Halaman login ----------
 if (document.body.classList.contains('login')) {
   const e = new URLSearchParams(location.search).get('e');
-  const msg = { invalid: 'Token salah atau sudah kedaluwarsa (token berganti tiap hari).', blocked: 'Terlalu banyak percobaan gagal. Coba lagi 15 menit lagi.' }[e];
+  const msg = {
+    invalid: 'Token salah atau sudah kedaluwarsa (token berganti tiap hari).',
+    blocked: 'Terlalu banyak percobaan gagal. Coba lagi 15 menit lagi.',
+  }[e];
   if (msg) {
     const el = document.getElementById('err');
     el.textContent = msg;
     el.hidden = false;
   }
 } else {
-  dashboard();
+  hubApp();
 }
 
-function dashboard() {
+function hubApp() {
   const $ = (id) => document.getElementById(id);
-  let state = null;
-  const openLogs = new Set();
-  const editing = new Map(); // id -> caption draft (jangan ditimpa saat polling)
+  const ROUTES = {
+    dashboard: { title: 'Dashboard', build: buildDashboard },
+    render: { title: 'Render Video', build: buildRender },
+    history: { title: 'History', build: buildHistory },
+  };
+  const ACTIVE = ['QUEUED', 'RENDERING'];
 
+  let state = null; // /api/state
+  let insights = null; // /api/insights
+  let route = null;
+  let page = null; // { update() } dari halaman aktif
+  let modalJobId = null;
+  let modalUpdate = null;
+  let lastSig = '';
+
+  // ---------- util ----------
   function h(tag, attrs = {}, ...kids) {
     const el = document.createElement(tag);
     for (const [k, v] of Object.entries(attrs)) {
@@ -57,22 +72,50 @@ function dashboard() {
     el.className = `notice ${kind}`;
     el.hidden = !text;
     clearTimeout(notice.t);
-    if (text) notice.t = setTimeout(() => (el.hidden = true), 8000);
+    if (text) notice.t = setTimeout(() => (el.hidden = true), 7000);
   }
 
+  const num = (n) => (n == null ? '—' : Number(n).toLocaleString('id-ID'));
   const fmtEta = (s) => (s == null ? '' : s >= 3600 ? `${Math.floor(s / 3600)} j ${Math.round((s % 3600) / 60)} m` : s >= 60 ? `${Math.round(s / 60)} menit` : `${s} dtk`);
-  const fmtDate = (s) => (s ? new Date(`${s.replace(' ', 'T')}Z`).toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'short' }) : '');
+  const toDate = (s) => (s ? new Date(/Z|[+-]\d\d:?\d\d$/.test(s) ? s : `${s.replace(' ', 'T')}Z`) : null);
+  const fmtDate = (s) => (s ? toDate(s).toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'short' }) : '—');
+  const fmtDay = (s) => (s ? toDate(s).toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' }) : '—');
+  const fmtDur = (s) => (s ? `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, '0')}` : '—');
+  const fmtMb = (b) => (b ? `${(b / 1e6).toFixed(1)} MB` : '—');
 
   function badge(j) {
     if (j.archiveStatus === 'ARCHIVED') return ['Diarsip', 'gray'];
     if (j.archiveStatus === 'ARCHIVING') return ['Mengarsip…', 'blue'];
     if (j.postedAt) return ['Tayang', 'green'];
-    if (j.queueStatus === 'PROCESSING') return ['Mengunggah ke FB…', 'blue'];
+    if (j.queueStatus === 'PROCESSING') return ['Upload FB…', 'blue'];
     if (j.queueStatus === 'PENDING') return ['Dijadwalkan', 'yellow'];
-    if (j.queueStatus === 'FAILED') return ['Upload FB gagal', 'red'];
-    return { QUEUED: ['Antre render', 'yellow'], RENDERING: ['Rendering', 'blue'], RENDERED: ['Siap publish', 'green'], FAILED: ['Render gagal', 'red'], CANCELLED: ['Dibatalkan', 'gray'] }[j.status] ?? [j.status, 'gray'];
+    if (j.queueStatus === 'FAILED') return ['Upload gagal', 'red'];
+    return {
+      QUEUED: ['Antre render', 'yellow'],
+      RENDERING: ['Rendering', 'blue'],
+      RENDERED: ['Siap publish', 'teal'],
+      FAILED: ['Render gagal', 'red'],
+      CANCELLED: ['Dibatalkan', 'gray'],
+    }[j.status] ?? [j.status, 'gray'];
+  }
+  const badgeEl = (j) => {
+    const [label, color] = badge(j);
+    return h('span', { class: `badge ${color}` }, label);
+  };
+
+  function thumb(j, cls = '') {
+    if (ACTIVE.includes(j.status)) {
+      return h('div', { class: `thumb loading ${cls}` },
+        h('div', { class: 'spinner' }),
+        h('span', { class: 'thumb-label' }, j.status === 'RENDERING' ? `${Math.round(j.progress * 100)}%` : 'Antre'));
+    }
+    if (j.hasThumb) {
+      return h('div', { class: `thumb ${cls}` }, h('img', { src: `/media/${j.id}.jpg?v=${encodeURIComponent(j.renderedAt || '')}`, alt: '', loading: 'lazy' }));
+    }
+    return h('div', { class: `thumb empty ${cls}` }, h('span', {}, j.status === 'FAILED' ? '!' : '▶'));
   }
 
+  // ---------- aksi job ----------
   async function act(j, action, body, okMsg) {
     try {
       const r = await api(`/api/jobs/${j.id}/${action}`, body ?? {});
@@ -83,118 +126,426 @@ function dashboard() {
       }
       notice(err.message, 'err');
     }
-    refresh();
+    await refresh(true);
   }
 
-  function card(j) {
-    const [label, color] = badge(j);
-    const canEditCaption = !j.queueStatus && !j.postedAt && j.archiveStatus !== 'ARCHIVED';
-    const buttons = [];
-    const btn = (text, onclick, cls = '') => buttons.push(h('button', { class: cls, onclick }, text));
-
-    if (j.status === 'QUEUED' || j.status === 'RENDERING') btn('Batalkan render', () => confirm('Batalkan render?') && act(j, 'cancel', {}, 'Render dibatalkan'), 'ghost');
-    if (['FAILED', 'CANCELLED'].includes(j.status) || (j.status === 'RENDERED' && !j.queueStatus && !j.postedAt)) {
-      btn(j.status === 'RENDERED' ? 'Render ulang' : 'Render lagi', () => act(j, 'render', {}, 'Masuk antrean render'), 'ghost');
-    }
+  function actionButtons(j, { compact = false } = {}) {
+    const out = [];
+    const btn = (text, onclick, cls = '') => out.push(h('button', { class: `${cls}${compact ? ' small' : ''}`, onclick }, text));
+    if (ACTIVE.includes(j.status)) btn('Batalkan', () => confirm('Batalkan render?') && act(j, 'cancel', {}, 'Render dibatalkan'), 'ghost');
     if (j.status === 'RENDERED' && !j.postedAt && (!j.queueStatus || j.queueStatus === 'FAILED')) {
       btn('Publish sekarang', () => confirm(`Publish "${j.title}" ke Facebook sekarang?`) && act(j, 'publish', {}, 'Sedang diunggah ke Facebook…'), 'primary');
-      btn(`Antrekan (${state.publishTime} WIB)`, () => act(j, 'queue', {}, (r) => `Dijadwalkan ${r.label}, jam ${r.time} WIB`));
+      btn(`Antrekan ${state.publishTime}`, () => act(j, 'queue', {}, (r) => `Dijadwalkan ${r.label}, jam ${r.time} WIB`));
     }
     if (j.queueStatus === 'PENDING') btn('Batalkan jadwal', () => act(j, 'unqueue', {}, 'Jadwal dibatalkan'), 'ghost');
     if (j.postedAt && (!j.archiveStatus || j.archiveStatus === 'ARCHIVE_FAILED')) {
-      btn('📦 Arsipkan sekarang', () => confirm('Arsipkan ke Google Drive lalu hapus dari server?') && act(j, 'archive', {}, 'Mengarsip ke Google Drive…'), 'primary');
+      btn('📦 Arsipkan', () => confirm('Arsipkan ke Google Drive lalu hapus dari server?') && act(j, 'archive', {}, 'Mengarsip ke Google Drive…'), 'primary');
     }
-    if (!['QUEUED', 'RENDERING'].includes(j.status) && !j.queueStatus && !j.postedAt) {
-      btn('Hapus', () => confirm(`Hapus "${j.title}" dari server?`) && act(j, 'delete', {}, 'Dihapus'), 'ghost danger');
+    if (['FAILED', 'CANCELLED'].includes(j.status) || (j.status === 'RENDERED' && !j.queueStatus && !j.postedAt)) {
+      btn(j.status === 'RENDERED' ? 'Render ulang' : 'Render lagi', () => act(j, 'render', {}, 'Masuk antrean render'), 'ghost');
     }
-    btn(openLogs.has(j.id) ? 'Tutup log' : 'Log', () => { openLogs.has(j.id) ? openLogs.delete(j.id) : openLogs.add(j.id); render(); }, 'ghost small');
+    if (!ACTIVE.includes(j.status) && !j.queueStatus && !j.postedAt) {
+      btn('Hapus', async () => {
+        if (!confirm(`Hapus "${j.title}" dari server?`)) return;
+        await act(j, 'delete', {}, 'Dihapus');
+        if (modalJobId === j.id) closeModal();
+      }, 'ghost danger');
+    }
+    return out;
+  }
 
-    const info = [];
-    if (j.status === 'RENDERING') info.push(h('div', { class: 'bar' }, h('div', { style: null, 'data-w': j.progress })), h('p', { class: 'small' }, `${Math.round(j.progress * 100)}% · sisa ±${fmtEta(j.eta)}`));
-    if (j.error) info.push(h('p', { class: 'err small' }, j.error));
-    if (j.queueStatus === 'PENDING') info.push(h('p', { class: 'small' }, `Tayang ${j.scheduledLabel}, jam ${state.publishTime} WIB (antrean #${j.queueId})`));
-    if (j.queueStatus === 'FAILED' && j.queueError) info.push(h('p', { class: 'err small' }, `Facebook: ${j.queueError}`));
+  function statusLines(j) {
+    const out = [];
+    const p = (text, cls = 'small') => out.push(h('p', { class: cls }, ...[text].flat()));
+    if (j.status === 'RENDERING') {
+      out.push(h('div', { class: 'bar' }, h('div', { 'data-w': j.progress })));
+      p(`${Math.round(j.progress * 100)}% · sisa ±${fmtEta(j.eta)}`);
+    }
+    if (j.status === 'QUEUED') p('Menunggu giliran render.', 'small muted');
+    if (j.error) p(j.error, 'small err');
+    if (j.queueStatus === 'PENDING') p(`Tayang ${j.scheduledLabel}, jam ${state.publishTime} WIB`);
+    if (j.queueStatus === 'FAILED' && j.queueError) p(`Facebook: ${j.queueError}`, 'small err');
     if (j.postedAt) {
-      info.push(h('p', { class: 'small' }, `Tayang ${fmtDate(j.postedAt)} · `, h('a', { href: `https://www.facebook.com/reel/${j.fbVideoId}`, target: '_blank', rel: 'noopener' }, 'lihat Reels')));
-      if (!j.archiveStatus) info.push(h('p', { class: 'muted small' }, `Otomatis diarsip ke Drive ${state.archiveAfterDays} hari setelah tayang.`));
+      p([`Tayang ${fmtDate(j.postedAt)} · `, h('a', { href: `https://www.facebook.com/reel/${j.fbVideoId}`, target: '_blank', rel: 'noopener' }, 'lihat Reels')]);
+      if (!j.archiveStatus) p(`Otomatis diarsip ke Drive ${state.archiveAfterDays} hari setelah tayang.`, 'small muted');
     }
-    if (j.archiveStatus === 'ARCHIVE_FAILED') info.push(h('p', { class: 'err small' }, `Arsip gagal: ${j.archiveError} (file lokal tidak dihapus)`));
-    if (j.archiveStatus === 'ARCHIVED') info.push(h('p', { class: 'small' }, `Diarsip ${fmtDate(j.archivedAt)} · `, h('a', { href: j.driveUrl, target: '_blank', rel: 'noopener' }, 'buka folder Drive')));
-
-    const caption = h('textarea', { rows: 4, disabled: !canEditCaption, maxlength: 5000 });
-    caption.value = editing.has(j.id) ? editing.get(j.id) : j.caption;
-    caption.addEventListener('input', () => editing.set(j.id, caption.value));
-    const saveCaption = canEditCaption
-      ? h('button', { class: 'ghost small', onclick: async () => { await act(j, 'caption', { caption: caption.value }, 'Caption disimpan'); editing.delete(j.id); } }, 'Simpan caption')
-      : null;
-
-    const el = h('article', { class: 'job' },
-      h('div', { class: 'job-head' },
-        h('div', {}, h('h2', {}, j.title), h('p', { class: 'muted small' }, `#${j.id} · ${j.slug} · diunggah ${fmtDate(j.createdAt)}${j.bytes ? ` · ${(j.bytes / 1e6).toFixed(1)} MB` : ''}${j.duration ? ` · ${j.duration.toFixed(0)} dtk` : ''}`)),
-        h('span', { class: `badge ${color}` }, label)),
-      h('div', { class: 'job-body' },
-        j.hasVideo ? h('video', { src: `/media/${j.id}.mp4`, controls: true, preload: 'metadata', playsinline: true }) : null,
-        h('div', { class: 'job-side' },
-          ...info,
-          h('label', { class: 'small muted' }, 'Caption'), caption, saveCaption,
-          h('div', { class: 'actions' }, buttons))),
-      openLogs.has(j.id) ? h('pre', { class: 'log', 'data-log': j.id }, 'memuat…') : null);
-    return el;
+    if (j.archiveStatus === 'ARCHIVE_FAILED') p(`Arsip gagal: ${j.archiveError} (file lokal tidak dihapus)`, 'small err');
+    if (j.archiveStatus === 'ARCHIVED') p([`Diarsip ${fmtDate(j.archivedAt)} · `, h('a', { href: j.driveUrl, target: '_blank', rel: 'noopener' }, 'folder Drive')]);
+    return out;
   }
 
-  function render() {
-    const root = $('jobs');
-    // Jangan ganggu video yang sedang diputar / textarea yang sedang diketik.
-    const playing = [...root.querySelectorAll('video')].some((v) => !v.paused);
-    const typing = document.activeElement?.tagName === 'TEXTAREA';
-    if (playing || typing) return;
-    root.replaceChildren(...(state.jobs.length ? state.jobs.map(card) : [h('p', { class: 'muted empty' }, 'Belum ada proyek. Unggah zip untuk mulai.')]));
+  const applyBars = (root) => {
     for (const bar of root.querySelectorAll('[data-w]')) bar.style.width = `${Math.round(Number(bar.dataset.w) * 100)}%`;
-    for (const pre of root.querySelectorAll('[data-log]')) api(`/api/jobs/${pre.dataset.log}/log`).then((t) => { pre.textContent = t; pre.scrollTop = pre.scrollHeight; }).catch(() => {});
-    $('session').textContent = `Sesi sampai ${fmtDate(state.session.expiresAt)}${state.drive ? '' : ' · ⚠️ Drive belum terhubung'}`;
+  };
+
+  // ---------- modal detail job ----------
+  function openJob(id) {
+    const j = state.jobs.find((x) => x.id === id);
+    if (!j) return;
+    modalJobId = id;
+    const media = h('div', { class: 'modal-media' });
+    const info = h('div', { class: 'modal-status' });
+    const actions = h('div', { class: 'actions' });
+    const canEdit = () => {
+      const x = state.jobs.find((y) => y.id === id);
+      return x && !x.queueStatus && !x.postedAt && x.archiveStatus !== 'ARCHIVED';
+    };
+    const caption = h('textarea', { rows: 9, maxlength: 5000 });
+    caption.value = j.caption;
+    const saveBtn = h('button', { class: 'ghost small', onclick: () => act(j, 'caption', { caption: caption.value }, 'Caption disimpan') }, 'Simpan caption');
+    const logPre = h('pre', { class: 'log', hidden: true });
+    const logBtn = h('button', {
+      class: 'ghost small',
+      onclick: async () => {
+        logPre.hidden = !logPre.hidden;
+        if (!logPre.hidden) {
+          logPre.textContent = 'memuat…';
+          logPre.textContent = await api(`/api/jobs/${id}/log`).catch((e) => e.message);
+          logPre.scrollTop = logPre.scrollHeight;
+        }
+      },
+    }, 'Log render');
+
+    let mediaKind = '';
+    modalUpdate = () => {
+      const x = state.jobs.find((y) => y.id === id);
+      if (!x) return closeModal();
+      const kind = x.hasVideo ? 'video' : ACTIVE.includes(x.status) ? `loading${Math.round(x.progress * 100)}` : 'thumb';
+      const playing = media.querySelector('video') && !media.querySelector('video').paused;
+      if (kind !== mediaKind && !playing) {
+        mediaKind = kind;
+        media.replaceChildren(x.hasVideo
+          ? h('video', { src: `/media/${x.id}.mp4`, controls: true, preload: 'metadata', playsinline: true, poster: x.hasThumb ? `/media/${x.id}.jpg` : null })
+          : thumb(x, 'big'));
+      }
+      info.replaceChildren(
+        h('div', { class: 'row' }, badgeEl(x), h('span', { class: 'muted small' }, `#${x.id} · ${x.slug}`)),
+        h('p', { class: 'small muted' }, `Diunggah ${fmtDate(x.createdAt)} · ${fmtDur(x.duration)} · ${fmtMb(x.bytes)}`),
+        ...statusLines(x),
+      );
+      applyBars(info);
+      actions.replaceChildren(...actionButtons(x), logBtn);
+      const editable = canEdit();
+      caption.disabled = !editable;
+      saveBtn.hidden = !editable;
+    };
+
+    $('modalBody').replaceChildren(
+      h('div', { class: 'modal-grid' },
+        media,
+        h('div', { class: 'modal-side' },
+          h('h2', {}, j.title),
+          info,
+          h('label', { class: 'small muted' }, 'Caption'),
+          caption,
+          saveBtn,
+          actions,
+          logPre)),
+    );
+    modalUpdate();
+    $('modal').hidden = false;
+    document.body.classList.add('no-scroll');
   }
 
-  async function refresh() {
-    try {
-      state = await api('/api/state');
-      render();
-    } catch (err) {
-      if (err.message !== 'Sesi habis') notice(`Gagal memuat: ${err.message}`, 'err');
-    }
+  function closeModal() {
+    const v = $('modalBody').querySelector('video');
+    if (v) v.pause();
+    $('modal').hidden = true;
+    $('modalBody').replaceChildren();
+    modalJobId = null;
+    modalUpdate = null;
+    document.body.classList.remove('no-scroll');
   }
+  $('modalClose').addEventListener('click', closeModal);
+  $('modal').addEventListener('click', (e) => e.target === $('modal') && closeModal());
+  document.addEventListener('keydown', (e) => e.key === 'Escape' && !$('modal').hidden && closeModal());
 
-  // ---------- Upload zip ----------
-  function upload(file) {
+  // ---------- upload ----------
+  function upload(file, msgEl, barEl) {
     if (!file) return;
     if (!file.name.toLowerCase().endsWith('.zip')) return notice('Pilih file .zip', 'err');
     const xhr = new XMLHttpRequest();
-    const bar = $('upbar');
-    bar.hidden = false;
-    $('upmsg').textContent = `Mengunggah ${file.name}…`;
-    xhr.upload.onprogress = (e) => e.lengthComputable && (bar.firstElementChild.style.width = `${(e.loaded / e.total) * 100}%`);
+    barEl.hidden = false;
+    msgEl.textContent = `Mengunggah ${file.name}…`;
+    xhr.upload.onprogress = (e) => e.lengthComputable && (barEl.firstElementChild.style.width = `${(e.loaded / e.total) * 100}%`);
     xhr.onload = () => {
-      bar.hidden = true;
+      barEl.hidden = true;
       let data = {};
       try { data = JSON.parse(xhr.responseText); } catch { /* bukan JSON */ }
       if (xhr.status === 201) {
-        $('upmsg').textContent = `✅ ${data.job.title} masuk antrean render.`;
-        refresh();
+        msgEl.textContent = `✅ ${data.job.title} masuk antrean render.`;
+        refresh(true);
       } else if (xhr.status === 401) location.href = '/';
-      else $('upmsg').textContent = `❌ ${data.error || `HTTP ${xhr.status}`}`;
+      else msgEl.textContent = `❌ ${data.error || `HTTP ${xhr.status}`}`;
     };
-    xhr.onerror = () => { bar.hidden = true; $('upmsg').textContent = '❌ Koneksi terputus saat upload'; };
+    xhr.onerror = () => { barEl.hidden = true; msgEl.textContent = '❌ Koneksi terputus saat upload'; };
     xhr.open('POST', '/api/upload');
     xhr.setRequestHeader('X-Hub', '1');
     xhr.setRequestHeader('Content-Type', 'application/zip');
     xhr.send(file);
   }
 
-  $('pick').addEventListener('click', () => $('file').click());
-  $('file').addEventListener('change', (e) => upload(e.target.files[0]));
-  const drop = $('drop');
-  drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
-  drop.addEventListener('dragleave', () => drop.classList.remove('over'));
-  drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); upload(e.dataTransfer.files[0]); });
+  function dropzone() {
+    const msg = h('p', { class: 'small' });
+    const bar = h('div', { class: 'bar', hidden: true }, h('div'));
+    const pick = h('button', { class: 'primary' }, 'Pilih file zip');
+    const zone = h('section', { class: 'card drop' },
+      h('div', { class: 'drop-ico' }, '⇪'),
+      h('p', {}, h('b', {}, 'Tarik file zip proyek ke sini')),
+      h('p', { class: 'muted small' }, 'Buat zip di laptop: ', h('code', {}, 'npm run hub:pack -- <slug>'), ' · render 1080×1920, satu per satu sesuai antrean'),
+      pick, bar, msg);
+    const input = $('file');
+    pick.addEventListener('click', () => input.click());
+    input.onchange = (e) => { upload(e.target.files[0], msg, bar); input.value = ''; };
+    zone.addEventListener('dragover', (e) => { e.preventDefault(); zone.classList.add('over'); });
+    zone.addEventListener('dragleave', () => zone.classList.remove('over'));
+    zone.addEventListener('drop', (e) => { e.preventDefault(); zone.classList.remove('over'); upload(e.dataTransfer.files[0], msg, bar); });
+    return zone;
+  }
+
+  // ---------- halaman: Dashboard ----------
+  function kpi(label, value, sub, tone = '') {
+    return h('div', { class: `kpi ${tone}` }, h('span', { class: 'kpi-label' }, label), h('b', { class: 'kpi-value' }, value), sub ? h('span', { class: 'kpi-sub' }, sub) : null);
+  }
+
+  function buildDashboard(view) {
+    const hubRow = h('section', { class: 'kpis' });
+    const platforms = h('section', { class: 'platforms' });
+    const fbStats = h('section', { class: 'kpis' });
+    const reels = h('section', { class: 'card' });
+    const insightNote = h('div');
+    view.append(
+      h('h2', { class: 'section-title' }, 'Ringkasan Render Hub'), hubRow,
+      h('h2', { class: 'section-title' }, 'Platform'), platforms,
+      h('h2', { class: 'section-title' }, 'Facebook · Reels'), fbStats, insightNote, reels,
+    );
+
+    const refreshBtn = h('button', { class: 'ghost small', onclick: () => loadInsights(true) }, '↻ Perbarui insight');
+    const stamp = h('span', { class: 'muted small' });
+    $('topActions').replaceChildren(stamp, refreshBtn);
+
+    function renderHub() {
+      const jobs = state.jobs;
+      const active = jobs.filter((j) => ACTIVE.includes(j.status));
+      const ready = jobs.filter((j) => j.status === 'RENDERED' && !j.queueStatus && !j.postedAt);
+      const scheduled = jobs.filter((j) => j.queueStatus === 'PENDING').sort((a, b) => a.scheduledDate.localeCompare(b.scheduledDate));
+      const posted = jobs.filter((j) => j.postedAt);
+      const waitingArchive = posted.filter((j) => j.archiveStatus !== 'ARCHIVED');
+      const rendering = active.find((j) => j.status === 'RENDERING');
+      hubRow.replaceChildren(
+        kpi('Antrean render', active.length, rendering ? `Rendering ${Math.round(rendering.progress * 100)}%` : 'tidak ada yang berjalan', active.length ? 'blue' : ''),
+        kpi('Siap publish', ready.length, ready.length ? 'menunggu Publish / Antrekan' : '—', ready.length ? 'teal' : ''),
+        kpi('Terjadwal', scheduled.length, scheduled[0] ? `berikutnya ${scheduled[0].scheduledLabel}` : 'belum ada jadwal', scheduled.length ? 'yellow' : ''),
+        kpi('Sudah tayang', posted.length, state.postedToday ? 'hari ini sudah tayang' : 'hari ini belum tayang', 'green'),
+        kpi('Menunggu arsip', waitingArchive.length, state.drive ? `otomatis ${state.archiveAfterDays} hari` : '⚠️ Drive belum terhubung'),
+      );
+    }
+
+    function platformCard(key, name, logo, p) {
+      const head = h('div', { class: 'pf-head' }, h('span', { class: `pf-logo ${key}` }, logo), h('b', {}, name));
+      if (!p) return h('div', { class: 'card platform' }, head, h('p', { class: 'muted small' }, 'Memuat…'));
+      if (p.connected && !p.error && p.page) {
+        return h('div', { class: 'card platform connected' }, head,
+          h('div', { class: 'pf-body' },
+            p.page.picture ? h('img', { class: 'avatar', src: p.page.picture, alt: '' }) : null,
+            h('div', {}, h('b', {}, p.page.name), h('p', { class: 'muted small' }, `${p.page.category ?? ''} · ${num(p.page.followers)} pengikut`))),
+          h('div', { class: 'pf-foot' }, h('span', { class: 'badge green' }, 'Terhubung'), h('a', { href: p.page.link, target: '_blank', rel: 'noopener', class: 'small' }, 'Buka Page ↗')));
+      }
+      if (p.error) {
+        return h('div', { class: 'card platform' }, head, h('p', { class: 'small err' }, p.error),
+          h('div', { class: 'pf-foot' }, h('span', { class: 'badge red' }, 'Bermasalah'), h('span', { class: 'muted small' }, 'Cek token: npm run fb:login')));
+      }
+      return h('div', { class: 'card platform' }, head,
+        h('p', { class: 'muted small' }, p.note ?? p.reason ?? ''),
+        h('div', { class: 'pf-foot' }, h('span', { class: 'badge gray' }, 'Belum terhubung'), h('button', { class: 'ghost small', disabled: true }, p.available === false ? 'Segera hadir' : 'Hubungkan')));
+    }
+
+    function renderInsights() {
+      const pf = insights?.platforms;
+      platforms.replaceChildren(
+        platformCard('fb', 'Facebook', 'f', pf?.facebook),
+        platformCard('yt', 'YouTube', '▶', pf?.youtube),
+        platformCard('tt', 'TikTok', '♪', pf?.tiktok),
+      );
+      const fb = pf?.facebook;
+      stamp.textContent = insights ? `Insight ${fmtDate(insights.fetchedAt)}${insights.cached ? ' (cache)' : ''}` : '';
+      if (!fb?.page) {
+        fbStats.replaceChildren(kpi('Pengikut', '—'), kpi('Reels', '—'), kpi('Views', '—'), kpi('Likes', '—'), kpi('Komentar', '—'));
+        reels.replaceChildren(h('p', { class: 'muted small' }, insights ? 'Data Facebook belum tersedia.' : 'Memuat insight Facebook…'));
+        return;
+      }
+      fbStats.replaceChildren(
+        kpi('Pengikut', num(fb.page.followers), `${num(fb.page.fans)} suka Page`),
+        kpi('Reels', num(fb.totals.reels), '25 terbaru'),
+        kpi('Views', num(fb.totals.views), 'total Reels terbaru'),
+        kpi('Likes', num(fb.totals.likes)),
+        kpi('Komentar', num(fb.totals.comments)),
+      );
+      insightNote.replaceChildren(fb.readInsights === false
+        ? h('p', { class: 'hint small' }, 'ℹ️ Insight lanjutan (jangkauan, durasi tonton, plays per Reels) butuh izin ', h('code', {}, 'read_insights'), '. Tambahkan izin itu di app Meta lalu jalankan ', h('code', {}, 'npm run fb:login'), '.')
+        : '');
+      reels.replaceChildren(
+        h('div', { class: 'card-head' }, h('b', {}, 'Reels terbaru'), h('span', { class: 'muted small' }, `${fb.reels.length} video`)),
+        fb.reels.length
+          ? h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
+            h('thead', {}, h('tr', {}, h('th', {}, 'Video'), h('th', {}, 'Tanggal'), h('th', { class: 'num' }, 'Views'), h('th', { class: 'num' }, 'Likes'), h('th', { class: 'num' }, 'Komentar'), h('th', {}, ''))),
+            h('tbody', {}, fb.reels.map((r) => h('tr', {},
+              h('td', {}, h('div', { class: 'cell-video' },
+                r.thumbnail ? h('img', { class: 'mini', src: r.thumbnail, alt: '' }) : h('span', { class: 'mini empty' }),
+                h('span', { class: 'clip' }, r.title || '(tanpa caption)'))),
+              h('td', { class: 'nowrap' }, fmtDay(r.createdAt)),
+              h('td', { class: 'num' }, num(r.views)),
+              h('td', { class: 'num' }, num(r.likes)),
+              h('td', { class: 'num' }, num(r.comments)),
+              h('td', {}, h('a', { href: r.url, target: '_blank', rel: 'noopener', class: 'small' }, 'Buka ↗')))))))
+          : h('p', { class: 'muted small' }, 'Belum ada Reels di Page ini.'),
+      );
+    }
+
+    async function loadInsights(force) {
+      refreshBtn.disabled = true;
+      try {
+        insights = await api(`/api/insights${force ? '?refresh=1' : ''}`);
+      } catch (err) {
+        notice(`Gagal memuat insight: ${err.message}`, 'err');
+      }
+      refreshBtn.disabled = false;
+      if (route === 'dashboard') renderInsights();
+    }
+
+    renderHub();
+    renderInsights();
+    if (!insights) loadInsights(false);
+    return { update: renderHub };
+  }
+
+  // ---------- halaman: Render Video ----------
+  function buildRender(view) {
+    $('topActions').replaceChildren();
+    const active = h('div', { class: 'active-list' });
+    const recent = h('div');
+    view.append(
+      dropzone(),
+      h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('b', {}, 'Sedang diproses'), h('span', { class: 'muted small' }, 'satu render sekaligus')), active),
+      h('section', { class: 'card' },
+        h('div', { class: 'card-head' }, h('b', {}, 'Riwayat render terakhir'), h('a', { href: '#/history', class: 'small' }, 'Lihat semua →')),
+        recent),
+    );
+
+    function update() {
+      const act = state.jobs.filter((j) => ACTIVE.includes(j.status)).sort((a, b) => (a.status === 'RENDERING' ? -1 : 1) - (b.status === 'RENDERING' ? -1 : 1) || a.id - b.id);
+      active.replaceChildren(...(act.length
+        ? act.map((j) => h('div', { class: 'active-item' },
+          thumb(j, 'sm'),
+          h('div', { class: 'grow' },
+            h('div', { class: 'row' }, h('b', { class: 'clip' }, j.title), badgeEl(j)),
+            j.status === 'RENDERING'
+              ? [h('div', { class: 'bar' }, h('div', { 'data-w': j.progress })), h('p', { class: 'small muted' }, `${Math.round(j.progress * 100)}% · sisa ±${fmtEta(j.eta)}`)]
+              : h('p', { class: 'small muted' }, 'Menunggu giliran')),
+          h('div', { class: 'actions' }, h('button', { class: 'ghost small', onclick: () => openJob(j.id) }, 'Detail'), ...actionButtons(j, { compact: true }))))
+        : [h('p', { class: 'muted small empty' }, 'Tidak ada render yang berjalan. Unggah zip untuk mulai.')]));
+      applyBars(active);
+
+      const done = state.jobs.filter((j) => !ACTIVE.includes(j.status)).slice(0, 5);
+      recent.replaceChildren(done.length
+        ? h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
+          h('thead', {}, h('tr', {}, h('th', {}, 'Video'), h('th', {}, 'Status'), h('th', { class: 'num' }, 'Durasi'), h('th', { class: 'num' }, 'Ukuran'), h('th', {}, 'Selesai render'), h('th', {}, ''))),
+          h('tbody', {}, done.map((j) => h('tr', { class: 'clickable', onclick: () => openJob(j.id) },
+            h('td', {}, h('div', { class: 'cell-video' }, thumb(j, 'mini'), h('span', { class: 'clip' }, j.title))),
+            h('td', {}, badgeEl(j)),
+            h('td', { class: 'num' }, fmtDur(j.duration)),
+            h('td', { class: 'num nowrap' }, fmtMb(j.bytes)),
+            h('td', { class: 'nowrap' }, j.renderedAt ? fmtDate(j.renderedAt) : '—'),
+            h('td', {}, h('button', { class: 'ghost small' }, 'Detail')))))))
+        : h('p', { class: 'muted small empty' }, 'Belum ada riwayat render.'));
+    }
+    update();
+    return { update };
+  }
+
+  // ---------- halaman: History ----------
+  const FILTERS = [
+    ['all', 'Semua', () => true],
+    ['active', 'Diproses', (j) => ACTIVE.includes(j.status)],
+    ['ready', 'Siap publish', (j) => j.status === 'RENDERED' && !j.queueStatus && !j.postedAt],
+    ['scheduled', 'Dijadwalkan', (j) => j.queueStatus === 'PENDING'],
+    ['posted', 'Tayang', (j) => j.postedAt && j.archiveStatus !== 'ARCHIVED'],
+    ['archived', 'Diarsip', (j) => j.archiveStatus === 'ARCHIVED'],
+    ['failed', 'Gagal', (j) => j.status === 'FAILED' || j.queueStatus === 'FAILED' || j.archiveStatus === 'ARCHIVE_FAILED'],
+  ];
+  let historyFilter = 'all';
+
+  function buildHistory(view) {
+    $('topActions').replaceChildren();
+    const chips = h('div', { class: 'chips' });
+    const search = h('input', { type: 'search', placeholder: 'Cari judul / slug…', class: 'search' });
+    const grid = h('div', { class: 'grid' });
+    view.append(h('div', { class: 'toolbar' }, chips, search), grid);
+    search.addEventListener('input', () => update());
+
+    function update() {
+      chips.replaceChildren(...FILTERS.map(([key, label, fn]) => {
+        const n = state.jobs.filter(fn).length;
+        return h('button', { class: `chip${historyFilter === key ? ' on' : ''}`, onclick: () => { historyFilter = key; update(); } }, `${label} `, h('span', { class: 'chip-n' }, n));
+      }));
+      const q = search.value.trim().toLowerCase();
+      const fn = FILTERS.find(([k]) => k === historyFilter)[2];
+      const jobs = state.jobs.filter(fn).filter((j) => !q || j.title.toLowerCase().includes(q) || j.slug.includes(q));
+      grid.replaceChildren(...(jobs.length
+        ? jobs.map((j) => h('article', { class: 'vcard', tabindex: 0, onclick: () => openJob(j.id), onkeydown: (e) => e.key === 'Enter' && openJob(j.id) },
+          thumb(j),
+          h('div', { class: 'vcard-body' },
+            badgeEl(j),
+            h('b', { class: 'vcard-title' }, j.title),
+            h('span', { class: 'muted small' }, `${fmtDay(j.createdAt)} · ${fmtDur(j.duration)}`))))
+        : [h('p', { class: 'muted empty' }, 'Tidak ada video untuk filter ini.')]));
+    }
+    update();
+    return { update };
+  }
+
+  // ---------- router & polling ----------
+  function go() {
+    const name = (location.hash.replace(/^#\/?/, '') || 'dashboard').split('/')[0];
+    route = ROUTES[name] ? name : 'dashboard';
+    for (const a of document.querySelectorAll('.nav a')) a.classList.toggle('on', a.dataset.route === route);
+    $('pageTitle').textContent = ROUTES[route].title;
+    document.title = `${ROUTES[route].title} · Render Hub`;
+    closeSidebar();
+    const view = $('view');
+    view.replaceChildren();
+    if (!state) return;
+    page = ROUTES[route].build(view);
+    view.scrollTop = 0;
+  }
+
+  async function refresh(force = false) {
+    try {
+      const next = await api('/api/state');
+      const sig = JSON.stringify(next.jobs);
+      const first = !state;
+      state = next;
+      const activeCount = state.jobs.filter((j) => ACTIVE.includes(j.status)).length;
+      $('navBadge').hidden = !activeCount;
+      $('navBadge').textContent = activeCount;
+      $('session').textContent = `Sesi sampai ${fmtDate(state.session.expiresAt)}${state.drive ? '' : ' · ⚠️ Drive belum terhubung'}`;
+      if (first) return go();
+      if (force || sig !== lastSig) {
+        const typing = document.activeElement?.tagName === 'TEXTAREA' && $('modal').contains(document.activeElement);
+        page?.update();
+        if (modalUpdate && !typing) modalUpdate();
+      }
+      lastSig = sig;
+    } catch (err) {
+      if (err.message !== 'Sesi habis') notice(`Gagal memuat: ${err.message}`, 'err');
+    }
+  }
+
+  // sidebar mobile
+  const openSidebar = () => { $('sidebar').classList.add('open'); $('scrim').hidden = false; };
+  function closeSidebar() { $('sidebar').classList.remove('open'); $('scrim').hidden = true; }
+  $('menuBtn').addEventListener('click', openSidebar);
+  $('scrim').addEventListener('click', closeSidebar);
 
   $('logoutAll').addEventListener('click', async () => {
     if (!confirm('Keluarkan SEMUA sesi (termasuk browser ini)?')) return;
@@ -202,6 +553,7 @@ function dashboard() {
     location.href = '/';
   });
 
+  window.addEventListener('hashchange', go);
   refresh();
-  setInterval(refresh, 4000);
+  setInterval(() => !document.hidden && refresh(), 4000);
 }

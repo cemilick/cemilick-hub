@@ -10,6 +10,8 @@ import { todayIn, formatTanggal } from '../time.js';
 import { COOKIE_NAME, parseCookies } from './auth.js';
 import { BundleError, extractBundle } from './bundle.js';
 import { driveConfigured } from './gdrive.js';
+import { getInsights } from './insights.js';
+import { makeThumb, thumbPath } from './renderer.js';
 
 const PUBLIC = fileURLToPath(new URL('./public/', import.meta.url));
 const STATIC = {
@@ -18,7 +20,7 @@ const STATIC = {
 };
 const SECURITY_HEADERS = {
   'Content-Security-Policy':
-    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; " +
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://*.fbcdn.net; media-src 'self'; " +
     "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
@@ -113,6 +115,7 @@ export function startHubServer(deps) {
       archivedAt: j.archived_at,
       driveUrl: j.drive_folder_url,
       hasVideo: Boolean(j.video_path && j.archive_status !== 'ARCHIVED' && existsSync(j.video_path)),
+      hasThumb: existsSync(thumbPath(j.id)) || Boolean(j.video_path && existsSync(j.video_path)),
     };
   }
 
@@ -160,6 +163,17 @@ export function startHubServer(deps) {
     } finally {
       await rm(zipTmp, { force: true }).catch(() => {});
     }
+  }
+
+  async function serveThumb(res, j) {
+    let file = thumbPath(j.id);
+    if (!existsSync(file)) {
+      // Job lama (sebelum fitur thumbnail): buat dari video bila masih ada di server.
+      if (!j.video_path || !existsSync(j.video_path)) throw new HttpError(404, 'Thumbnail tidak ada');
+      file = await makeThumb(j.video_path, j.id, Math.min(2, (j.duration || 6) / 3));
+    }
+    res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=3600' });
+    createReadStream(file).pipe(res);
   }
 
   function serveVideo(req, res, j) {
@@ -246,6 +260,7 @@ export function startHubServer(deps) {
         if (j.queue_status || j.posted_at) throw new HttpError(409, 'Video yang sudah dijadwalkan/tayang tidak bisa dihapus (gunakan arsip)');
         if (!hubStore.deleteJob(id)) throw new HttpError(409, 'Job tidak bisa dihapus');
         await rm(j.dir, { recursive: true, force: true });
+        await rm(thumbPath(id), { force: true });
         return json(res, 200, { ok: true });
       }
       default:
@@ -310,7 +325,14 @@ export function startHubServer(deps) {
       return send(res, 200, '{"ok":true}', { 'Content-Type': 'application/json; charset=utf-8', 'Set-Cookie': cookie('', 0) });
     }
 
-    let m = /^\/media\/(\d+)\.mp4$/.exec(path);
+    if (req.method === 'GET' && path === '/api/insights') {
+      return json(res, 200, await getInsights({ refresh: url.searchParams.get('refresh') === '1' }));
+    }
+
+    let m = /^\/media\/(\d+)\.jpg$/.exec(path);
+    if (m && req.method === 'GET') return serveThumb(res, getJobOr404(Number(m[1])));
+
+    m = /^\/media\/(\d+)\.mp4$/.exec(path);
     if (m && req.method === 'GET') return serveVideo(req, res, getJobOr404(Number(m[1])));
 
     m = /^\/api\/jobs\/(\d+)\/log$/.exec(path);

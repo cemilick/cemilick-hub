@@ -54,8 +54,7 @@ export function createHubStore(db) {
       FROM render_jobs j LEFT JOIN fb_queue f ON f.id = j.queue_id WHERE j.id = ?`),
     listJobs: db.prepare(`SELECT j.*, f.status AS queue_status, f.scheduled_date, f.error_message AS queue_error
       FROM render_jobs j LEFT JOIN fb_queue f ON f.id = j.queue_id
-      WHERE j.archive_status IS NOT 'ARCHIVED' OR j.archived_at > datetime('now', '-14 days')
-      ORDER BY j.id DESC LIMIT 100`),
+      ORDER BY j.id DESC LIMIT 300`),
     claimRender: db.prepare(`UPDATE render_jobs
       SET status = 'RENDERING', progress = 0, eta_sec = NULL, error = NULL,
           render_started_at = datetime('now'), updated_at = datetime('now')

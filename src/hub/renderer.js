@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import { createServer } from 'node:http';
-import { createReadStream, createWriteStream, existsSync, statSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync, mkdirSync, statSync } from 'node:fs';
 import { rename, rm } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -91,6 +91,22 @@ function lowerPriority(pid) {
   } catch {
     /* tidak didukung / tidak diizinkan: abaikan */
   }
+}
+
+export const thumbsDir = () => resolve(config.hub.dir, 'thumbs');
+export const thumbPath = (jobId) => join(thumbsDir(), `${jobId}.jpg`);
+
+/** Thumbnail 360x640 dari detik ke-`at` video (disimpan terpisah agar tetap ada setelah arsip). */
+export function makeThumb(videoPath, jobId, at = 2) {
+  mkdirSync(thumbsDir(), { recursive: true });
+  const out = thumbPath(jobId);
+  return new Promise((ok, fail) => {
+    const p = spawn(config.hub.ffmpeg, ['-y', '-v', 'error', '-ss', String(at), '-i', videoPath, '-frames:v', '1', '-vf', 'scale=360:-2', '-q:v', '4', out]);
+    let err = '';
+    p.stderr.on('data', (d) => (err += d));
+    p.on('error', fail);
+    p.on('close', (code) => (code === 0 && existsSync(out) ? ok(out) : fail(new Error(`thumbnail gagal: ${err.trim().slice(-200)}`))));
+  });
 }
 
 /** ffprobe -> { width, height, duration, hasAudio } */
@@ -242,6 +258,7 @@ export function startRenderWorker(hubStore, { notify = () => {}, intervalMs = 10
       });
       hubStore.setRendered(job.id, res);
       log(`OK ${(res.bytes / 1e6).toFixed(1)} MB`);
+      await makeThumb(res.videoPath, job.id, Math.min(2, res.duration / 3)).catch((e) => log(e.message));
       notify(job, 'rendered');
     } catch (err) {
       const cancelled = controller.signal.aborted;
