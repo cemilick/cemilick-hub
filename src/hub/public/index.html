@@ -1,48 +1,57 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="id">
+
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex">
-<title>Render Hub · Cemilick.dev</title>
-<link rel="stylesheet" href="/style.css">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Render Hub</title>
+  <link rel="stylesheet" href="./style.css" />
 </head>
-<body class="app">
-<aside id="sidebar" class="sidebar">
-  <div class="brand">
-    <span class="brand-mark">C</span>
-    <div><b>Render Hub</b><small>Cemilick.dev</small></div>
-  </div>
-  <nav class="nav">
-    <a href="#/dashboard" data-route="dashboard"><span class="ico">▦</span>Dashboard</a>
-    <a href="#/render" data-route="render"><span class="ico">▶</span>Render Video<span id="navBadge" class="nav-badge" hidden></span></a>
-    <a href="#/history" data-route="history"><span class="ico">☰</span>History</a>
-  </nav>
-  <div class="sidebar-foot">
-    <p id="session" class="muted small"></p>
-    <form method="post" action="/logout"><button class="ghost block">Logout</button></form>
-    <button id="logoutAll" class="ghost danger block">Logout semua sesi</button>
-  </div>
-</aside>
-<div id="scrim" class="scrim" hidden></div>
 
-<div class="main">
-  <header class="topbar">
-    <button id="menuBtn" class="icon-btn" aria-label="Menu">☰</button>
-    <h1 id="pageTitle">Dashboard</h1>
-    <div id="topActions" class="top-actions"></div>
-  </header>
-  <p id="notice" class="notice" hidden></p>
-  <main id="view" class="view"></main>
-</div>
+<body>
+  <div id="scrim" class="scrim" hidden></div>
+  <div class="layout">
+    <aside id="sidebar" class="sidebar">
+      <div class="brand">Render Hub</div>
+      <nav class="nav">
+        <a href="#/dashboard" data-route="dashboard">Dashboard</a>
+        <a href="#/render" data-route="render">
+          <span>Render Video</span>
+          <span id="navBadge" class="nav-badge" hidden>0</span>
+        </a>
+        <a href="#/history" data-route="history">History</a>
+        <a href="#/agent" data-route="agent">AI Agent</a>
+      </nav>
+      <div class="sidebar-foot">
+        <div id="session" class="muted small"></div>
+        <button id="logoutAll" type="button" class="ghost small">Logout semua sesi</button>
+      </div>
+    </aside>
 
-<div id="modal" class="modal" hidden>
-  <div class="modal-box" role="dialog" aria-modal="true">
-    <button id="modalClose" class="icon-btn modal-close" aria-label="Tutup">✕</button>
-    <div id="modalBody"></div>
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="menuBtn" type="button" class="icon-btn" aria-label="Menu">☰</button>
+          <h1 id="pageTitle">Dashboard</h1>
+        </div>
+        <div id="topActions" class="top-actions"></div>
+      </header>
+
+      <div id="notice" class="notice" hidden></div>
+      <main id="view" class="view"></main>
+    </div>
   </div>
-</div>
-<input id="file" type="file" accept=".zip" hidden>
-<script src="/app.js"></script>
+
+  <input id="file" type="file" accept=".zip" hidden />
+
+  <div id="modal" class="modal" hidden>
+    <div class="modal-card">
+      <button id="modalClose" type="button" class="modal-close" aria-label="Tutup">✕</button>
+      <div id="modalBody"></div>
+    </div>
+  </div>
+
+  <script src="./app.js"></script>
 </body>
+
 </html>

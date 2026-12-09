@@ -9,6 +9,7 @@ import { config } from '../config.js';
 import { todayIn, formatTanggal } from '../time.js';
 import { COOKIE_NAME, parseCookies } from './auth.js';
 import { BundleError, extractBundle } from './bundle.js';
+import { chatWithInstance, listClaudeInstances, resetAgentSession } from './claudeAgent.js';
 import { driveConfigured } from './gdrive.js';
 import { getInsights } from './insights.js';
 import { makeThumb, thumbPath } from './renderer.js';
@@ -36,8 +37,8 @@ class HttpError extends Error {
 }
 
 /**
- * Web Render Hub.
- * deps: { hubStore, store, auth, worker, archiver, publisher, notifyChatId, tg(text) }
+- Web Render Hub.
+- deps: { hubStore, store, auth, worker, archiver, publisher, notifyChatId, tg(text) }
  */
 export function startHubServer(deps) {
   const { hubStore, store, auth, worker, archiver, publisher, notifyChatId, tg } = deps;
@@ -157,11 +158,11 @@ export function startHubServer(deps) {
       worker.kick();
       json(res, 201, { job: jobView(hubStore.getJob(job.id)) });
     } catch (err) {
-      await rm(dir, { recursive: true, force: true }).catch(() => {});
+      await rm(dir, { recursive: true, force: true }).catch(() => { });
       if (err instanceof BundleError) throw new HttpError(400, err.message);
       throw err;
     } finally {
-      await rm(zipTmp, { force: true }).catch(() => {});
+      await rm(zipTmp, { force: true }).catch(() => { });
     }
   }
 
@@ -252,7 +253,7 @@ export function startHubServer(deps) {
       case 'archive': {
         if (!j.posted_at) throw new HttpError(409, 'Arsip hanya untuk video yang sudah tayang');
         if (!driveConfigured()) throw new HttpError(409, 'Google Drive belum dihubungkan (npm run google:login)');
-        archiver.archive(id).catch(() => {});
+        archiver.archive(id).catch(() => { });
         return json(res, 202, { ok: true });
       }
       case 'delete': {
@@ -293,7 +294,7 @@ export function startHubServer(deps) {
         if (r.reason === 'blocked') console.warn(`[hub] login diblokir sementara untuk ${ip}`);
         return redirect(res, `/?e=${r.reason}`);
       }
-      tg(`🔐 Login baru ke Render Hub\nIP: ${ip}\nBrowser: ${String(ua ?? '-').slice(0, 150)}\n\nBukan kamu? Buka Render Hub → "Logout semua sesi", atau kirim /logoutall`);
+      tg(`ðŸ” Login baru ke Render Hub\nIP: ${ip}\nBrowser: ${String(ua ?? '-').slice(0, 150)}\n\nBukan kamu? Buka Render Hub â†’ "Logout semua sesi", atau kirim /logoutall`);
       return redirect(res, '/', { 'Set-Cookie': cookie(r.sid, config.hub.sessionDays * 86400) });
     }
 
@@ -321,12 +322,28 @@ export function startHubServer(deps) {
     if (req.method === 'POST' && path === '/api/upload') return handleUpload(req, res);
     if (req.method === 'POST' && path === '/api/logout-all') {
       const n = auth.logoutAll();
-      tg(`🔒 Semua sesi Render Hub (${n}) sudah dikeluarkan.`);
+      tg(`ðŸ”’ Semua sesi Render Hub (${n}) sudah dikeluarkan.`);
       return send(res, 200, '{"ok":true}', { 'Content-Type': 'application/json; charset=utf-8', 'Set-Cookie': cookie('', 0) });
     }
 
     if (req.method === 'GET' && path === '/api/insights') {
       return json(res, 200, await getInsights({ refresh: url.searchParams.get('refresh') === '1' }));
+    }
+
+    if (req.method === 'GET' && path === '/api/agent/instances') {
+      return json(res, 200, { instances: listClaudeInstances() });
+    }
+
+    if (req.method === 'POST' && path === '/api/agent/chat') {
+      const body = JSON.parse((await readBody(req, 256 * 1024)) || '{}');
+      const result = await chatWithInstance(body);
+      return json(res, 200, result);
+    }
+
+    if (req.method === 'POST' && path === '/api/agent/reset') {
+      const body = JSON.parse((await readBody(req, 64 * 1024)) || '{}');
+      resetAgentSession(body.sessionId);
+      return json(res, 200, { ok: true });
     }
 
     let m = /^\/media\/(\d+)\.jpg$/.exec(path);
