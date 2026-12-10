@@ -1977,3 +1977,18 @@ select,
     margin-left: 54px;
   }
 }
+
+/* chat proyek dikunci selama render final */
+.composer.locked .composer-row,
+.composer.locked .quick {
+  opacity: .55;
+}
+
+.composer.locked textarea {
+  cursor: not-allowed;
+}
+
+button[disabled].danger {
+  opacity: .45;
+  cursor: not-allowed;
+}

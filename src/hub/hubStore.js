@@ -70,9 +70,8 @@ export function createHubStore(db) {
     recoverRendering: db.prepare(`UPDATE render_jobs SET status = 'QUEUED', progress = 0, updated_at = datetime('now')
       WHERE status = 'RENDERING' AND format <> 'studio' RETURNING id`),
     // job 'studio' dirender oleh Claude di proyek Studio, bukan oleh worker
-    startExternal: db.prepare(`UPDATE render_jobs SET status = 'RENDERING', progress = 0, eta_sec = NULL, error = NULL,
-      render_started_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`),
-    listExternalRendering: db.prepare(`SELECT * FROM render_jobs WHERE status = 'RENDERING' AND format = 'studio' ORDER BY id`),
+    abandonStudioJobs: db.prepare(`UPDATE render_jobs SET status = 'CANCELLED', error = 'Render oleh Claude (versi lama) dihentikan; klik Render final lagi di proyeknya.',
+      updated_at = datetime('now') WHERE format = 'studio' AND status IN ('QUEUED','RENDERING') RETURNING id`),
     setCaption: db.prepare(`UPDATE render_jobs SET caption = :caption, updated_at = datetime('now') WHERE id = :id`),
     setQueue: db.prepare(`UPDATE render_jobs SET queue_id = :queueId, updated_at = datetime('now') WHERE id = :id`),
     setPosted: db.prepare(`UPDATE render_jobs SET fb_video_id = :videoId, posted_at = datetime('now'), updated_at = datetime('now') WHERE id = :id`),
@@ -117,8 +116,7 @@ export function createHubStore(db) {
     requeue: (id) => Number(q.requeue.run(id).changes) > 0,
     cancelQueued: (id) => Number(q.cancelQueued.run(id).changes) > 0,
     recoverRendering: () => q.recoverRendering.all(),
-    startExternal: (id) => q.startExternal.run(id),
-    listExternalRendering: () => q.listExternalRendering.all(),
+    abandonStudioJobs: () => q.abandonStudioJobs.all(),
     setCaption: (id, caption) => q.setCaption.run({ id, caption }),
     setQueue: (id, queueId) => q.setQueue.run({ id, queueId }),
     setPosted: (id, videoId) => q.setPosted.run({ id, videoId }),

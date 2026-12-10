@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { basename, extname, join, resolve } from 'node:path';
@@ -12,7 +12,7 @@ import { BundleError, extractBundle } from './bundle.js';
 import { PackError, packProject } from './pack.js';
 import { driveConfigured } from './gdrive.js';
 import { StudioError } from './studio.js';
-import { STUDIO_FORMAT, createStudioFinal } from './studioFinal.js';
+import { SKILL_FORMAT, SkillRenderError, finalPlan } from './skillRender.js';
 import { getInsights } from './insights.js';
 import { makeThumb, thumbPath } from './renderer.js';
 
@@ -49,9 +49,8 @@ export function startHubServer(deps) {
   const incoming = resolve(config.hub.dir, 'incoming');
   mkdirSync(jobsRoot, { recursive: true });
   mkdirSync(incoming, { recursive: true });
-  const studioFinalCtl = studio
-    ? createStudioFinal({ hubStore, studio, jobsRoot, notify: (text) => tg?.(text) })
-    : { start() { throw new HttpError(503, 'Studio tidak aktif'); }, cancel: () => false, stop() { } };
+  // job 'studio' versi lama (dirender Claude) yang masih berjalan tidak dipantau lagi
+  for (const { id } of hubStore.abandonStudioJobs()) console.log(`[hub] job #${id} (render oleh Claude, versi lama) dihentikan`);
   const page = (name) => readFileSync(join(PUBLIC, name));
 
   const clientIp = (req) =>
@@ -101,7 +100,7 @@ export function startHubServer(deps) {
       slug: j.slug,
       title: j.title,
       format: j.format,
-      studioId: j.format === STUDIO_FORMAT ? studio?.findByJob(j.id) ?? null : null,
+      studioId: studio?.findByJob(j.id) ?? null,
       caption: j.caption,
       status: j.status,
       progress: j.progress,
@@ -181,10 +180,9 @@ export function startHubServer(deps) {
     }
   }
 
-  // Studio -> "Render final": hub:pack di server, lalu masuk antrean Render Video
-  // Studio -> "Render final" (selalu HD):
-  //   Explainer 3D  : hub:pack di server -> antrean worker (GPU)
-  //   skill lain    : job 'studio' -> Claude merender HD di proyeknya -> dipantau studioFinalCtl
+  // Studio -> "Render final" (selalu HD, tanpa Claude):
+  //   Explainer 3D : hub:pack di server -> antrean worker (renderer Hub, GPU)
+  //   skill lain   : job 'skill' -> worker menjalankan skrip render final skill (--stage render, HD)
   async function studioFinal(id) {
     const info = studio.finalInfo(id);
     if (studio.isRunning(id)) throw new HttpError(409, 'Claude masih bekerja. Tunggu sampai selesai.');
@@ -195,11 +193,23 @@ export function startHubServer(deps) {
         throw new HttpError(409, `Proyek ini sudah ada di Render Final Video (job #${prev.id}, ${prev.status}).`);
       }
     }
+    const title = topicTitle(info.slug) || studio.get(id).title;
     if (!info.hub) {
-      const job = studioFinalCtl.start(id, { slug: info.slug, title: topicTitle(info.slug) || studio.get(id).title });
+      const skill = studio.get(id).skill;
+      try {
+        finalPlan(studio.root, skill, info.slug); // cek proyek siap sebelum masuk antrean
+      } catch (err) {
+        if (err instanceof SkillRenderError) throw new HttpError(400, `Render final belum bisa: ${err.message}`);
+        throw err;
+      }
+      const dir = join(jobsRoot, `${Date.now()}-${randomBytes(8).toString('hex')}`);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'skill.json'), JSON.stringify({ skill, slug: info.slug, sessionId: id }));
+      const job = hubStore.createJob({ slug: info.slug, title, format: SKILL_FORMAT, caption: '', dir });
+      worker.kick();
       const session = studio.markFinal(id, {
         jobId: job.id,
-        text: `🎞️ Render final HD dimulai. Pantau di Render Final Video (job #${job.id}); video otomatis masuk ke sana setelah selesai.`,
+        text: `🎞️ ${info.slug} masuk antrean Render Final Video sebagai job #${job.id} (HD, skrip render skill di server). Chat dikunci sampai render selesai atau dibatalkan.`,
       });
       return { job: jobView(job), session: withJob(session) };
     }
@@ -219,12 +229,24 @@ export function startHubServer(deps) {
       const extra = packed.warnings.map((w) => ` ⚠️ ${w}`).join('');
       const session = studio.markFinal(id, {
         jobId: job.id,
-        text: `🎬 ${info.slug} dibungkus (hub:pack) dan masuk antrean Render Final Video sebagai job #${job.id} (HD 1080×1920, GPU server).${extra}`,
+        text: `🎬 ${info.slug} dibungkus (hub:pack) dan masuk antrean Render Final Video sebagai job #${job.id} (HD 1080×1920, GPU server). Chat dikunci sampai render selesai atau dibatalkan.${extra}`,
       });
       return { job: jobView(job), session: withJob(session) };
     } finally {
       await rm(zipTmp, { force: true }).catch(() => { });
     }
+  }
+
+  /** Job render final yang masih antre/dirender untuk sesi ini (chat & hapus proyek dikunci). */
+  function activeFinal(id) {
+    const jobId = studio.get(id).final?.jobId;
+    const j = jobId ? hubStore.getJob(jobId) : null;
+    return j && ['QUEUED', 'RENDERING'].includes(j.status) ? j : null;
+  }
+
+  function assertUnlocked(id, what) {
+    const j = activeFinal(id);
+    if (j) throw new HttpError(423, `${what} dikunci selama render final berjalan (job #${j.id}). Tunggu selesai atau batalkan job-nya.`);
   }
 
   /** Lengkapi info render final sesi dengan status job yang sebenarnya (job bisa dibatalkan/gagal/dihapus). */
@@ -233,7 +255,7 @@ export function startHubServer(deps) {
     if (!f?.jobId) return session;
     const j = hubStore.getJob(f.jobId);
     const final = j
-      ? { ...f, jobStatus: j.status, jobPosted: Boolean(j.posted_at) }
+      ? { ...f, jobStatus: j.status, jobPosted: Boolean(j.posted_at), locked: ['QUEUED', 'RENDERING'].includes(j.status), progress: j.progress }
       : { ...f, jobId: null, jobStatus: null, lastJobId: f.jobId }; // job sudah dihapus
     return { ...session, final };
   }
@@ -324,6 +346,7 @@ export function startHubServer(deps) {
     if (req.method !== 'POST' || !action) throw new HttpError(405, 'Metode tidak didukung');
     switch (action) {
       case 'message': {
+        assertUnlocked(id, 'Chat');
         const b = await body();
         return json(res, 200, { session: withJob(studio.send(id, { text: b.text, attachments: b.attachments })) });
       }
@@ -333,9 +356,11 @@ export function startHubServer(deps) {
         studio.stop(id);
         return json(res, 200, { ok: true });
       case 'delete':
+        assertUnlocked(id, 'Hapus proyek');
         studio.remove(id);
         return json(res, 200, { ok: true });
       case 'upload': {
+        assertUnlocked(id, 'Upload');
         const limit = config.studio.maxUploadMb * 1024 * 1024;
         if (Number(req.headers['content-length'] || 0) > limit) throw new HttpError(413, `File maksimal ${config.studio.maxUploadMb} MB`);
         return json(res, 201, await studio.saveUpload(id, url.searchParams.get('name'), req, limit));
@@ -352,16 +377,12 @@ export function startHubServer(deps) {
 
     switch (action) {
       case 'render': {
-        if (j.format === STUDIO_FORMAT) throw new HttpError(409, 'Video ini dirender oleh Claude. Buka proyeknya di Studio lalu klik Render final lagi.');
+        if (j.format === 'studio') throw new HttpError(409, 'Job versi lama (dirender Claude). Buka proyeknya lalu klik Render final lagi.');
         if (!hubStore.requeue(id)) throw new HttpError(409, 'Job tidak bisa dirender ulang (sedang antre/render, atau sudah dijadwalkan/tayang)');
         worker.kick();
         return json(res, 200, { ok: true });
       }
       case 'cancel': {
-        if (j.format === STUDIO_FORMAT) {
-          if (!studioFinalCtl.cancel(id)) throw new HttpError(409, 'Job tidak sedang dirender');
-          return json(res, 200, { ok: true });
-        }
         if (!worker.cancel(id)) throw new HttpError(409, 'Job tidak sedang antre/render');
         return json(res, 200, { ok: true });
       }
@@ -526,6 +547,5 @@ export function startHubServer(deps) {
   server.listen(config.hub.port, config.hub.host, () =>
     console.log(`[hub] Render Hub berjalan di http://${config.hub.host}:${config.hub.port}`),
   );
-  server.on('close', () => studioFinalCtl.stop());
   return server;
 }

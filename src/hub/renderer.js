@@ -8,6 +8,7 @@ import { extname, join, resolve, sep } from 'node:path';
 import { setPriority } from 'node:os';
 import { config } from '../config.js';
 import { projectDir } from './bundle.js';
+import { SKILL_FORMAT, renderSkillJob } from './skillRender.js';
 
 // Render 1080x1920 dari proyek 3D yang diunggah.
 // Keamanan: kode dari zip HANYA dijalankan di dalam halaman Chromium. render.mjs bawaan zip tidak dipakai;
@@ -223,7 +224,7 @@ export async function renderJob(jobDir, { onProgress = () => {}, signal, log = (
 }
 
 /** Antrean render: satu job sekaligus. */
-export function startRenderWorker(hubStore, { notify = () => {}, intervalMs = 10_000 } = {}) {
+export function startRenderWorker(hubStore, { notify = () => {}, intervalMs = 10_000, skillRoot = null } = {}) {
   let current = null; // { id, controller }
   let stopped = false;
 
@@ -245,18 +246,24 @@ export function startRenderWorker(hubStore, { notify = () => {}, intervalMs = 10
     };
     let lastSave = 0;
     try {
-      if (!existsSync(join(job.dir, 'project', 'index.html'))) throw new Error('File proyek tidak ditemukan di server (folder job terhapus?)');
-      log(`mulai render "${job.title}"`);
-      const res = await renderJob(job.dir, {
-        signal: controller.signal,
-        log,
-        onProgress: (p, eta) => {
-          if (Date.now() - lastSave > 3000 || p >= 1) {
-            lastSave = Date.now();
-            hubStore.setProgress(job.id, p, eta);
-          }
-        },
-      });
+      const onProgress = (p, eta) => {
+        if (Date.now() - lastSave > 3000 || p >= 1) {
+          lastSave = Date.now();
+          hubStore.setProgress(job.id, p, eta);
+        }
+      };
+      let res;
+      if (job.format === SKILL_FORMAT) {
+        if (!skillRoot) throw new Error('Root FBPRO (STUDIO_DIR) belum diatur');
+        if (!existsSync(join(job.dir, 'skill.json'))) throw new Error('Data job tidak ditemukan di server (folder job terhapus?)');
+        log(`mulai render final "${job.title}"`);
+        res = await renderSkillJob(job, { root: skillRoot, signal: controller.signal, log, onProgress, probe });
+        if (res.caption && !hubStore.getJob(job.id)?.caption) hubStore.setCaption(job.id, res.caption);
+      } else {
+        if (!existsSync(join(job.dir, 'project', 'index.html'))) throw new Error('File proyek tidak ditemukan di server (folder job terhapus?)');
+        log(`mulai render "${job.title}"`);
+        res = await renderJob(job.dir, { signal: controller.signal, log, onProgress });
+      }
       hubStore.setRendered(job.id, res);
       log(`OK ${(res.bytes / 1e6).toFixed(1)} MB`);
       await makeThumb(res.videoPath, job.id, Math.min(2, res.duration / 3)).catch((e) => log(e.message));

@@ -94,7 +94,9 @@ Menu **Generate Video** (submenu bisa dilipat) berisi:
 **Render final selalu HD** (1080×1920, atau 1920×1080 untuk video 16:9). Tombol **🎞️ Render final** di proyek Studio membuka konfirmasi, lalu:
 
 - **Explainer 3D**: server menjalankan `hub:pack` dan memasukkan proyek ke antrean worker (GPU server).
-- **Skill lain** (Rani & Reno, horor, pixel, what-if): job langsung muncul di Render Final Video sebagai "Dirender oleh Claude". Claude merender versi HD di proyeknya, Hub memantau `contents/<slug>/video/*.mp4`, lalu menyalin video ke job sehingga bisa dipublish/diarsip seperti biasa. Membatalkan job ini menghentikan Claude.
+- **Skill lain** (Rani & Reno, horor, pixel, what-if): **tanpa Claude**. Job masuk antrean yang sama, lalu worker menjalankan skrip render final skill di root FBPRO (`.venv` Python, `topics/<slug>.json --stage render`, HD; what-if: `node render.mjs` + ffmpeg 1080×1920). Hasil `contents/<slug>/video/<slug>.mp4` disalin ke job beserta caption-nya. Batalkan/Render lagi/Publish sama seperti job biasa.
+
+Selama job render final masih antre atau dirender, chat, upload audio, dan **Hapus proyek** di proyek Studio-nya dikunci (UI dan server, HTTP 423). Kunci terbuka saat job selesai, gagal, dibatalkan, atau dihapus.
 
 ### Studio (Generate from Scratch)
 

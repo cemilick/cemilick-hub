@@ -114,7 +114,7 @@ function hubApp() {
     if (ACTIVE.includes(j.status)) {
       return h('div', { class: `thumb loading ${cls}` },
         h('div', { class: 'spinner' }),
-        h('span', { class: 'thumb-label' }, j.status !== 'RENDERING' ? 'Antre' : j.format === 'studio' ? 'Claude' : `${Math.round(j.progress * 100)}%`));
+        h('span', { class: 'thumb-label' }, j.status !== 'RENDERING' ? 'Antre' : j.format === 'skill' && !j.progress ? 'Mulai' : `${Math.round(j.progress * 100)}%`));
     }
     if (j.hasThumb) {
       return h('div', { class: `thumb ${cls}` }, h('img', { src: `/media/${j.id}.jpg?v=${encodeURIComponent(j.renderedAt || '')}`, alt: '', loading: 'lazy' }));
@@ -180,13 +180,15 @@ function hubApp() {
   function statusLines(j) {
     const out = [];
     const p = (text, cls = 'small') => out.push(h('p', { class: cls }, ...[text].flat()));
-    if (j.status === 'RENDERING' && j.format === 'studio') {
-      p(['Dirender oleh Claude di Studio (HD). ', j.studioId ? h('a', { href: `#/continue/${j.studioId}` }, 'Buka proyek →') : ''], 'small muted');
+    if (j.status === 'RENDERING' && j.format === 'skill' && !j.progress) {
+      out.push(h('div', { class: 'bar indeterminate' }, h('div')));
+      p('Menjalankan skrip render final skill (HD)…', 'small muted');
     } else if (j.status === 'RENDERING') {
       out.push(h('div', { class: 'bar' }, h('div', { 'data-w': j.progress })));
       p(`${Math.round(j.progress * 100)}% · sisa ±${fmtEta(j.eta)}`);
     }
     if (j.status === 'QUEUED') p('Menunggu giliran render.', 'small muted');
+    if (j.studioId) p(['Dari proyek Studio · ', h('a', { href: `#/continue/${j.studioId}`, onclick: () => closeModal() }, 'buka proyek →')], 'small muted');
     if (j.error) p(j.error, 'small err');
     if (j.queueStatus === 'PENDING') p(`Tayang ${j.scheduledLabel}, jam ${state.publishTime} WIB`);
     if (j.queueStatus === 'FAILED' && j.queueError) p(`Facebook: ${j.queueError}`, 'small err');
@@ -511,8 +513,8 @@ function hubApp() {
           thumb(j, 'sm'),
           h('div', { class: 'grow' },
             h('div', { class: 'row' }, h('b', { class: 'clip' }, j.title), badgeEl(j)),
-            j.status === 'RENDERING' && j.format === 'studio'
-              ? [h('div', { class: 'bar indeterminate' }, h('div')), h('p', { class: 'small muted' }, 'Dirender oleh Claude (HD) · ',
+            j.status === 'RENDERING' && j.format === 'skill' && !j.progress
+              ? [h('div', { class: 'bar indeterminate' }, h('div')), h('p', { class: 'small muted' }, 'Skrip render final skill (HD) · ',
                 j.studioId ? h('a', { href: `#/continue/${j.studioId}` }, 'buka proyek') : 'proyek Studio')]
               : j.status === 'RENDERING'
                 ? [h('div', { class: 'bar' }, h('div', { 'data-w': j.progress })), h('p', { class: 'small muted' }, `${Math.round(j.progress * 100)}% · sisa ±${fmtEta(j.eta)}`)]
@@ -966,6 +968,7 @@ function hubApp() {
     chat.addEventListener('drop', (e) => {
       e.preventDefault();
       chat.classList.remove('over');
+      if (lockedJob()) return notice(`Chat dikunci selama render final (job #${lockedJob()}) berjalan.`, 'err');
       for (const f of e.dataTransfer.files) uploadAudio(f);
     });
 
@@ -1015,15 +1018,25 @@ function hubApp() {
       paintComposer();
     }
 
+    const lockedJob = () => (s?.final?.locked ? s.final.jobId : null);
+
     function paintComposer() {
       const running = s?.status === 'running';
       const uploading = pend().some((a) => !a.path && !a.error);
-      sendBtn.disabled = running || uploading || !s;
-      sendBtn.textContent = uploading ? 'Mengunggah…' : 'Kirim';
-      text.placeholder = running ? 'Claude sedang bekerja… kamu bisa menyiapkan pesan & audio berikutnya' : 'Balas, minta revisi, atau lampirkan audio…';
+      const lock = lockedJob();
+      form.classList.toggle('locked', Boolean(lock));
+      text.disabled = Boolean(lock);
+      attachBtn.disabled = Boolean(lock);
+      for (const b of quick.querySelectorAll('button')) b.disabled = Boolean(lock);
+      sendBtn.disabled = Boolean(lock) || running || uploading || !s;
+      sendBtn.textContent = lock ? '🔒 Dikunci' : uploading ? 'Mengunggah…' : 'Kirim';
+      text.placeholder = lock
+        ? `🔒 Chat dikunci selama render final (job #${lock}) berjalan`
+        : running ? 'Claude sedang bekerja… kamu bisa menyiapkan pesan & audio berikutnya' : 'Balas, minta revisi, atau lampirkan audio…';
     }
 
     async function send() {
+      if (lockedJob()) return;
       const ready = pend().filter((a) => a.path);
       const msg = text.value.trim();
       if (!msg && !ready.length) return text.focus();
@@ -1137,8 +1150,18 @@ function hubApp() {
           finalAction(running),
           running
             ? h('button', { class: 'small danger', onclick: stop }, '■ Hentikan')
-            : h('button', { class: 'ghost small danger', onclick: remove }, 'Hapus proyek')),
+            : h('button', {
+              class: 'ghost small danger', onclick: remove, disabled: Boolean(lockedJob()),
+              title: lockedJob() ? 'Tidak bisa dihapus selama render final berjalan' : 'Hapus proyek ini',
+            }, 'Hapus proyek')),
       );
+      const lock = lockedJob();
+      if (lock) {
+        const pct = s.final.jobStatus === 'RENDERING' && s.final.progress ? ` ${Math.round(s.final.progress * 100)}%` : '';
+        audioHint.replaceChildren(`🔒 Render final job #${lock} ${s.final.jobStatus === 'QUEUED' ? 'sedang antre' : `sedang dirender${pct}`}. Chat & hapus proyek dikunci sampai selesai atau dibatalkan · `,
+          h('a', { href: '#/final' }, 'lihat Render Final Video →'));
+        return;
+      }
       const need = k.audio?.length ? ['🎙️ Audio yang dibutuhkan: ', ...k.audio.flatMap((a, i) => [i ? ', ' : '', h('code', {}, a)]), ' · klik 📎 atau tarik file ke sini'] : [];
       audioHint.replaceChildren(...need);
     }
@@ -1166,7 +1189,7 @@ function hubApp() {
       ok.addEventListener('click', async () => {
         ok.disabled = true;
         cancel.disabled = true;
-        ok.textContent = f.hub ? 'Membungkus proyek (hub:pack)…' : 'Memulai render…';
+        ok.textContent = f.hub ? 'Membungkus proyek (hub:pack)…' : 'Memasukkan ke antrean…';
         err.hidden = true;
         try {
           const r = await api(`/api/studio/sessions/${id}/final`, {});
@@ -1174,9 +1197,7 @@ function hubApp() {
           closeModal();
           await refresh(true);
           location.hash = '#/final';
-          notice(f.hub
-            ? `🎞️ "${r.job.title}" masuk antrean Render Final Video sebagai job #${r.job.id}`
-            : `🎞️ Claude mulai merender "${r.job.title}" (job #${r.job.id}). Video otomatis siap di sini setelah selesai.`);
+          notice(`🎞️ "${r.job.title}" masuk antrean Render Final Video sebagai job #${r.job.id}. Chat proyeknya dikunci sampai selesai.`);
         } catch (e) {
           err.textContent = e.message;
           err.hidden = false;
@@ -1190,8 +1211,9 @@ function hubApp() {
         f.hub
           ? h('p', {}, 'Proyek ', h('code', {}, f.slug || '(slug belum diketahui)'), ' akan dibungkus dengan ', h('code', {}, 'hub:pack'),
             ' lalu masuk antrean ', h('b', {}, 'Render Final Video'), ' dan dirender HD 1080×1920 memakai GPU server.')
-          : h('p', {}, 'Claude akan merender versi final ', h('b', {}, 'HD'), ' proyek ', h('code', {}, f.slug || '(slug belum diketahui)'),
-            ' di server. Job-nya langsung muncul di ', h('b', {}, 'Render Final Video'), ', dan videonya otomatis siap di sana setelah selesai.'),
+          : h('p', {}, 'Proyek ', h('code', {}, f.slug || '(slug belum diketahui)'), ' masuk antrean ', h('b', {}, 'Render Final Video'),
+            '. Server menjalankan skrip render final skill-nya (HD) tanpa Claude, satu per satu sesuai antrean.'),
+        h('p', { class: 'small' }, '🔒 Selama antre/dirender, chat dan tombol hapus proyek dikunci.'),
         h('p', { class: 'muted small' }, 'Setelah itu video bisa dipublish ke Facebook atau diantrekan. Render 4K tidak dipakai.'),
         f.preview ? null : h('p', { class: 'hint small' }, '⚠️ Belum ada video preview di proyek ini. Sebaiknya cek preview dulu.'),
         f.jobId && ['FAILED', 'CANCELLED'].includes(f.jobStatus)

@@ -51,9 +51,19 @@ export function createHub(store) {
   });
 
   const worker = startRenderWorker(hubStore, {
+    skillRoot: config.studio.dir,
     notify: (job, kind, detail) => {
       if (kind === 'rendered') tg(`🎬 Render selesai: "${job.title}" (#${job.id}).\nBuka Render Hub untuk preview, lalu Publish / Antrekan.`);
       else tg(`❌ Render "${job.title}" (#${job.id}) gagal:\n${String(detail).slice(0, 500)}`);
+      // catat juga di chat proyek Studio asalnya (bila ada)
+      const sid = studio?.findByJob(job.id);
+      if (sid) {
+        try {
+          studio.note(sid, kind === 'rendered'
+            ? `✅ Render final job #${job.id} selesai. Video siap dipublish di Render Final Video. Chat dibuka lagi.`
+            : `❌ Render final job #${job.id} gagal: ${String(detail).slice(0, 300)}. Chat dibuka lagi; perbaiki lalu klik Render final lagi.`, kind !== 'rendered');
+        } catch { /* proyek sudah dihapus */ }
+      }
     },
   });
 
