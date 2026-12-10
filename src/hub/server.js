@@ -9,6 +9,7 @@ import { config } from '../config.js';
 import { todayIn, formatTanggal } from '../time.js';
 import { COOKIE_NAME, parseCookies } from './auth.js';
 import { BundleError, extractBundle } from './bundle.js';
+import { PackError, packProject } from './pack.js';
 import { driveConfigured } from './gdrive.js';
 import { StudioError } from './studio.js';
 import { getInsights } from './insights.js';
@@ -151,16 +152,56 @@ export function startHubServer(deps) {
         createWriteStream(zipTmp),
       );
       if (size === 0) throw new HttpError(400, 'File kosong');
+      const job = await ingestZip(zipTmp, dir);
+      json(res, 201, { job: jobView(job) });
+    } finally {
+      await rm(zipTmp, { force: true }).catch(() => { });
+    }
+  }
+
+  /** Validasi + ekstrak zip ke folder job baru, lalu masukkan ke antrean render. */
+  async function ingestZip(zipTmp, dir) {
+    try {
       mkdirSync(dir, { recursive: true });
       const manifest = extractBundle(zipTmp, dir);
       renameSync(zipTmp, join(dir, 'bundle.zip'));
       const job = hubStore.createJob({ ...manifest, dir });
       worker.kick();
-      json(res, 201, { job: jobView(hubStore.getJob(job.id)) });
+      return hubStore.getJob(job.id);
     } catch (err) {
       await rm(dir, { recursive: true, force: true }).catch(() => { });
       if (err instanceof BundleError) throw new HttpError(400, err.message);
       throw err;
+    }
+  }
+
+  // Studio -> "Render final": hub:pack di server, lalu masuk antrean Render Video
+  async function studioFinal(id) {
+    const info = studio.finalInfo(id);
+    if (!info.hub) throw new HttpError(400, 'Skill ini belum bisa dirender oleh Render Hub. Minta Claude merender final di chat.');
+    if (studio.isRunning(id)) throw new HttpError(409, 'Claude masih bekerja. Tunggu sampai selesai.');
+    if (!info.slug) throw new HttpError(400, 'Slug proyek belum diketahui (belum ada file di contents/<slug>/).');
+    if (info.jobId) {
+      const prev = hubStore.getJob(info.jobId);
+      if (prev && !['FAILED', 'CANCELLED'].includes(prev.status)) {
+        throw new HttpError(409, `Proyek ini sudah ada di Render Video (job #${prev.id}, ${prev.status}).`);
+      }
+    }
+    let packed;
+    try {
+      packed = packProject(studio.root, info.slug);
+    } catch (err) {
+      if (err instanceof PackError) throw new HttpError(400, `hub:pack gagal: ${err.message}`);
+      throw err;
+    }
+    const name = randomBytes(8).toString('hex');
+    const zipTmp = join(incoming, `${name}.zip`);
+    mkdirSync(incoming, { recursive: true });
+    packed.zip.writeZip(zipTmp);
+    try {
+      const job = await ingestZip(zipTmp, join(jobsRoot, `${Date.now()}-${name}`));
+      const session = studio.markFinal(id, { jobId: job.id, slug: info.slug, warnings: packed.warnings });
+      return { job: jobView(job), session };
     } finally {
       await rm(zipTmp, { force: true }).catch(() => { });
     }
@@ -216,7 +257,7 @@ export function startHubServer(deps) {
     const body = async () => JSON.parse((await readBody(req, 256 * 1024)) || '{}');
 
     if (req.method === 'GET' && path === '/api/studio/meta') {
-      return json(res, 200, { skills: studio.skills(), instances: studio.instances(), root: studio.root });
+      return json(res, 200, { skills: studio.skills(), instances: studio.instances(), root: studio.root, provider: studio.provider() });
     }
     if (req.method === 'GET' && path === '/api/studio/sessions') {
       return json(res, 200, { sessions: studio.list() });
@@ -236,7 +277,7 @@ export function startHubServer(deps) {
       return serveFile(req, res, file, type, 'private, no-cache', extra);
     }
 
-    const m = /^\/api\/studio\/sessions\/([0-9a-f-]{36})(?:\/(message|stop|delete|upload))?$/.exec(path);
+    const m = /^\/api\/studio\/sessions\/([0-9a-f-]{36})(?:\/(message|stop|delete|upload|final))?$/.exec(path);
     if (!m) throw new HttpError(404, 'Tidak ditemukan');
     const [, id, action] = m;
     if (req.method === 'GET' && !action) return json(res, 200, { session: studio.get(id) });
@@ -246,6 +287,8 @@ export function startHubServer(deps) {
         const b = await body();
         return json(res, 200, { session: studio.send(id, { text: b.text, attachments: b.attachments }) });
       }
+      case 'final':
+        return json(res, 201, await studioFinal(id));
       case 'stop':
         studio.stop(id);
         return json(res, 200, { ok: true });

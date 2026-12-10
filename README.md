@@ -83,7 +83,16 @@ SERVER (web, lewat Cloudflare Tunnel):
    → [📦 Arsipkan sekarang] atau otomatis ARCHIVE_AFTER_DAYS (3) hari → Google Drive (cek MD5) → hapus lokal
 ```
 
-### Studio (menu AI Agent)
+### Generate Video
+
+Menu **Generate Video** punya dua bagian (juga ada sebagai submenu di sidebar):
+
+- **Generate from Scratch** (Studio): dari ide sampai preview bersama Claude. Riwayat proyek bisa dicari berdasarkan judul.
+- **Render Final Video**: antrean render Render Hub (upload zip `hub:pack`).
+
+Untuk proyek Explainer 3D, tombol **🎞️ Render final** di Studio membuka konfirmasi, lalu server menjalankan `hub:pack` untuk proyek itu dan memasukkannya langsung ke antrean Render Final Video. Skill lain (Rani & Reno, horor, pixel, what-if) belum punya format zip Render Hub, jadi render final-nya tetap dikerjakan Claude di chat.
+
+### Studio (Generate from Scratch)
 
 Membuat video langsung dari web memakai skill Claude Code di proyek FBPRO (Rani & Reno, Explainer 3D, Horor paper-cut, Pixel series, 3D "what if"):
 
@@ -97,6 +106,8 @@ pilih skill → tulis ide → Claude menganalisis + menulis naskah (narasi.txt t
 - Claude boleh memakai Bash/Read/Write/Edit/Agent/WebSearch di folder proyek (tanpa dialog izin), karena user tidak bisa menjawab dialog dari web. Hub sudah dilindungi login token harian.
 - File yang disebut Claude (`contents/…`, `topics/…`, `series/…`, `briefs/…`) bisa dibuka/diputar dari web; folder lain (mis. `.env`, `.claude`) tidak bisa.
 - Bila Claude bekerja lebih dari 1 menit, bot mengabari lewat Telegram saat selesai.
+- **Gateway API (opsional):** isi `STUDIO_BASE_URL` + `STUDIO_API_KEY` (+ `STUDIO_MODEL`, `STUDIO_SMALL_MODEL` dengan ID model yang tersedia di gateway). Proyek lama tetap memakai folder akunnya di `~/claude-instances` (tempat transkrip `--resume`), hanya endpoint API-nya yang berubah. Proyek baru tanpa akun langganan memakai `HUB_DIR/studio/claude-config`. Kosongkan kedua variabel untuk kembali ke langganan.
+- **Cadangan riwayat:** saat Hub start, semua `HUB_DIR/studio/*.json` disalin ke `HUB_DIR/studio-backups/<tanggal>/` (sekali per hari, 14 hari terakhir).
 - **Syarat:** bot dijalankan dengan **PM2 di host** (bukan Docker), karena Studio memakai `claude` CLI, `~/claude-instances`, Python `.venv`, ffmpeg, dan Chromium milik host. Siapkan dari laptop: `bash fbpro-sync.sh --setup`.
 
 ### Login

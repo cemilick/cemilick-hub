@@ -224,3 +224,89 @@ test('validasi: skill tak dikenal, ide kosong, kirim saat masih berjalan, batas 
   studio.remove(a.id);
   assert.throws(() => studio.get(a.id), /tidak ditemukan/);
 });
+
+test('render final: slug, flag hub/preview, markFinal tersimpan', async () => {
+  const root = project();
+  const { studio } = studioWith(root, () => ({
+    lines: [{ type: 'assistant', message: { content: [{ type: 'text', text: 'Preview: `contents/demo/video/demo-preview.mp4`' }] } }, { type: 'result', subtype: 'success', result: 'ok' }],
+  }));
+  const ex = studio.create({ skill: 'explain-video', idea: 'Microwave' });
+  await until(() => !studio.isRunning(ex.id));
+  assert.deepEqual(studio.get(ex.id).final, { slug: 'demo', hub: true, preview: true, jobId: null });
+
+  const s = studio.markFinal(ex.id, { jobId: 7, slug: 'demo', warnings: ['Caption tidak ditemukan'] });
+  assert.equal(s.final.jobId, 7);
+  assert.match(s.messages.at(-1).text, /job #7.*Caption tidak ditemukan/);
+  const again = studioWith(root, () => ({})).studio;
+  assert.equal(again.get(ex.id).final.jobId, 7);
+
+  const rr = studio.create({ skill: 'rani-reno-video', idea: 'Langit' });
+  await until(() => !studio.isRunning(rr.id));
+  assert.equal(studio.get(rr.id).final.hub, false);
+});
+
+test('gateway: env ANTHROPIC_*, kunci tidak bocor ke UI, sesi lama tetap di folder akunnya', async () => {
+  const root = project();
+  const ok = () => ({ lines: [{ type: 'system', subtype: 'init' }, { type: 'result', subtype: 'success', result: 'ok' }] });
+  // 1) proyek lama dibuat saat masih memakai langganan
+  const before = studioWith(root, ok).studio;
+  const old = before.create({ skill: 'explain-video', idea: 'Proyek lama' });
+  await until(() => !before.isRunning(old.id));
+
+  // 2) Hub restart dengan gateway aktif
+  process.env.ANTHROPIC_AUTH_TOKEN = 'oauth-lama';
+  const gw = { baseUrl: 'https://gw.example', apiKey: 'cr-live-RAHASIA', smallModel: 'claude-haiku-x' };
+  const { studio, calls } = studioWith(root, ok, { gateway: gw, model: 'claude-sonnet-x' });
+  delete process.env.ANTHROPIC_AUTH_TOKEN;
+  assert.equal(studio.get(old.id).messages.length, before.get(old.id).messages.length, 'riwayat lama termuat');
+
+  studio.send(old.id, { text: 'lanjut' });
+  await until(() => !studio.isRunning(old.id));
+  const c = calls[0];
+  assert.ok(c.args.includes('--resume'), 'sesi lama dilanjutkan, bukan dibuat ulang');
+  assert.equal(c.opts.env.CLAUDE_CONFIG_DIR, join(root, 'akun-a'), 'transkrip lama dicari di folder akun yang sama');
+  assert.equal(c.opts.env.ANTHROPIC_BASE_URL, 'https://gw.example');
+  assert.equal(c.opts.env.ANTHROPIC_API_KEY, 'cr-live-RAHASIA');
+  assert.equal(c.opts.env.ANTHROPIC_DEFAULT_HAIKU_MODEL, 'claude-haiku-x');
+  assert.equal(c.opts.env.ANTHROPIC_AUTH_TOKEN, undefined);
+  assert.ok(c.args.includes('claude-sonnet-x'));
+
+  const ui = JSON.stringify([studio.get(old.id), studio.list(), studio.provider(), studio.instances()]);
+  assert.ok(!ui.includes('RAHASIA'), 'API key tidak boleh terkirim ke browser');
+  assert.deepEqual(studio.provider(), { mode: 'gateway', host: 'gw.example', model: 'claude-sonnet-x' });
+  assert.equal(studio.get(old.id).provider, 'gw.example');
+});
+
+test('gateway tanpa akun langganan: proyek baru memakai folder config sendiri', async () => {
+  const root = project();
+  const { studio, calls } = studioWith(root, () => ({ lines: [{ type: 'result', subtype: 'success', result: 'ok' }] }), {
+    gateway: { baseUrl: 'https://gw.example', apiKey: 'k' },
+    instances: () => [],
+    instanceDir: () => null,
+  });
+  const s = studio.create({ skill: 'explain-video', idea: 'Baru' });
+  await until(() => !studio.isRunning(s.id));
+  assert.equal(s.instanceId, 'gateway');
+  assert.equal(calls[0].opts.env.CLAUDE_CONFIG_DIR, join(root, '.hub-studio', 'claude-config'));
+  // tanpa gateway dan tanpa akun: error jelas
+  const none = studioWith(root, () => ({}), { instances: () => [], instanceDir: () => null }).studio;
+  assert.throws(() => none.create({ skill: 'explain-video', idea: 'x' }), /STUDIO_BASE_URL/);
+});
+
+test('backup harian riwayat Studio: disalin sekali per hari, simpan N hari terakhir', async () => {
+  const { backupSessions } = await import('../src/hub/studio.js');
+  const root = mkdtempSync(join(tmpdir(), 'bak-'));
+  const data = join(root, 'studio');
+  const bak = join(root, 'studio-backups');
+  mkdirSync(data);
+  writeFileSync(join(data, 'a.json'), '{"id":"a"}');
+  for (const d of ['2026-01-01', '2026-01-02', '2026-01-03']) mkdirSync(join(bak, d), { recursive: true });
+  const target = backupSessions(data, bak, 2);
+  assert.equal(readFileSync(join(target, 'a.json'), 'utf8'), '{"id":"a"}');
+  writeFileSync(join(data, 'a.json'), '{"id":"a","baru":1}');
+  backupSessions(data, bak, 2); // hari yang sama: tidak menimpa salinan pagi
+  assert.equal(readFileSync(join(target, 'a.json'), 'utf8'), '{"id":"a"}');
+  const { readdirSync } = await import('node:fs');
+  assert.equal(readdirSync(bak).length, 2);
+  assert.ok(existsSync(join(data, 'a.json')), 'file asli tidak disentuh');
+});

@@ -63,6 +63,7 @@ export function createHub(store) {
     dataDir: `${config.hub.dir}/studio`,
     instance: config.studio.instance,
     model: config.studio.model,
+    gateway: config.studio.gateway,
     maxRunning: config.studio.maxRunning,
     timeoutMs: config.studio.timeoutMin * 60_000,
     onFinish: (s, info) => {

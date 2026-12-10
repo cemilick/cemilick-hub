@@ -78,6 +78,12 @@ export const config = {
     maxRunning: number('STUDIO_MAX_RUNNING', 2),
     timeoutMin: number('STUDIO_TIMEOUT_MIN', 90),
     maxUploadMb: number('STUDIO_MAX_UPLOAD_MB', 300),
+    // Gateway API pihak ketiga yang kompatibel Anthropic (opsional). Diisi keduanya = Studio memakai gateway.
+    gateway: {
+      baseUrl: process.env.STUDIO_BASE_URL?.trim().replace(/\/+$/, '') || '',
+      apiKey: process.env.STUDIO_API_KEY?.trim() || '',
+      smallModel: process.env.STUDIO_SMALL_MODEL?.trim() || '',
+    },
   },
   schedule: {
     timezone: process.env.TZ_NAME?.trim() || 'Asia/Jakarta',

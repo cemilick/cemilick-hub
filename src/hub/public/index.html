@@ -15,12 +15,21 @@
       <div class="brand">Render Hub</div>
       <nav class="nav">
         <a href="#/dashboard" data-route="dashboard">Dashboard</a>
-        <a href="#/render" data-route="render">
-          <span>Render Video</span>
-          <span id="navBadge" class="nav-badge" hidden>0</span>
+        <a href="#/generate" data-route="generate">
+          <span>Generate Video</span>
+          <span id="genBadge" class="nav-badge" hidden>0</span>
         </a>
+        <div class="nav-sub">
+          <a href="#/scratch" data-route="scratch">
+            <span>✨ Generate from Scratch</span>
+            <span id="scratchBadge" class="nav-badge" hidden>0</span>
+          </a>
+          <a href="#/final" data-route="final">
+            <span>🎞️ Render Final Video</span>
+            <span id="navBadge" class="nav-badge" hidden>0</span>
+          </a>
+        </div>
         <a href="#/history" data-route="history">History</a>
-        <a href="#/agent" data-route="agent">AI Agent</a>
       </nav>
       <div class="sidebar-foot">
         <div id="session" class="muted small"></div>

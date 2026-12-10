@@ -20,10 +20,13 @@ function hubApp() {
   const $ = (id) => document.getElementById(id);
   const ROUTES = {
     dashboard: { title: 'Dashboard', build: buildDashboard },
-    render: { title: 'Render Video', build: buildRender },
+    generate: { title: 'Generate Video', build: buildGenerate },
+    scratch: { title: 'Generate from Scratch', build: buildAgent, group: 'generate' },
+    final: { title: 'Render Final Video', build: buildRender, group: 'generate' },
     history: { title: 'History', build: buildHistory },
-    agent: { title: 'AI Agent', build: buildAgent },
   };
+  // alamat lama tetap jalan (bookmark / link lama)
+  const ALIASES = { render: 'final', agent: 'scratch' };
   const ACTIVE = ['QUEUED', 'RENDERING'];
 
   let state = null; // /api/state
@@ -124,7 +127,10 @@ function hubApp() {
       const r = await api(`/api/jobs/${j.id}/${action}`, body ?? {});
       notice(typeof okMsg === 'function' ? okMsg(r) : okMsg, 'ok');
     } catch (err) {
-      if (err.data?.needForce && confirm(`${err.message}\n\nTetap publish sekarang? (aturan 1 video/hari akan terlewati)`)) {
+      if (err.data?.needForce && await askConfirm({
+        icon: '⚠️', title: 'Tetap publish sekarang?',
+        text: [err.message, 'Aturan 1 video per hari akan terlewati.'], ok: 'Tetap publish',
+      })) {
         return act(j, action, { ...body, force: true }, okMsg);
       }
       notice(err.message, 'err');
@@ -135,21 +141,32 @@ function hubApp() {
   function actionButtons(j, { compact = false } = {}) {
     const out = [];
     const btn = (text, onclick, cls = '') => out.push(h('button', { class: `${cls}${compact ? ' small' : ''}`, onclick }, text));
-    if (ACTIVE.includes(j.status)) btn('Batalkan', () => confirm('Batalkan render?') && act(j, 'cancel', {}, 'Render dibatalkan'), 'ghost');
+    if (ACTIVE.includes(j.status)) {
+      btn('Batalkan', async () => await askConfirm({
+        icon: '⏹️', title: 'Batalkan render?', text: `Render "${j.title}" dihentikan. Bisa dirender lagi nanti.`, ok: 'Batalkan render', cancel: 'Kembali', danger: true,
+      }) && act(j, 'cancel', {}, 'Render dibatalkan'), 'ghost');
+    }
     if (j.status === 'RENDERED' && !j.postedAt && (!j.queueStatus || j.queueStatus === 'FAILED')) {
-      btn('Publish sekarang', () => confirm(`Publish "${j.title}" ke Facebook sekarang?`) && act(j, 'publish', {}, 'Sedang diunggah ke Facebook…'), 'primary');
+      btn('Publish sekarang', async () => await askConfirm({
+        icon: '📤', title: 'Publish ke Facebook sekarang?', text: `"${j.title}" langsung diunggah dan tayang di Page.`, ok: 'Publish sekarang',
+      }) && act(j, 'publish', {}, 'Sedang diunggah ke Facebook…'), 'primary');
       btn(`Antrekan ${state.publishTime}`, () => act(j, 'queue', {}, (r) => `Dijadwalkan ${r.label}, jam ${r.time} WIB`));
     }
     if (j.queueStatus === 'PENDING') btn('Batalkan jadwal', () => act(j, 'unqueue', {}, 'Jadwal dibatalkan'), 'ghost');
     if (j.postedAt && (!j.archiveStatus || j.archiveStatus === 'ARCHIVE_FAILED')) {
-      btn('📦 Arsipkan', () => confirm('Arsipkan ke Google Drive lalu hapus dari server?') && act(j, 'archive', {}, 'Mengarsip ke Google Drive…'), 'primary');
+      btn('📦 Arsipkan', async () => await askConfirm({
+        icon: '📦', title: 'Arsipkan ke Google Drive?',
+        text: `Video, zip proyek, dan caption "${j.title}" diunggah ke Drive. File di server baru dihapus setelah semua file di Drive cocok (MD5).`, ok: 'Arsipkan',
+      }) && act(j, 'archive', {}, 'Mengarsip ke Google Drive…'), 'primary');
     }
     if (['FAILED', 'CANCELLED'].includes(j.status) || (j.status === 'RENDERED' && !j.queueStatus && !j.postedAt)) {
       btn(j.status === 'RENDERED' ? 'Render ulang' : 'Render lagi', () => act(j, 'render', {}, 'Masuk antrean render'), 'ghost');
     }
     if (!ACTIVE.includes(j.status) && !j.queueStatus && !j.postedAt) {
       btn('Hapus', async () => {
-        if (!confirm(`Hapus "${j.title}" dari server?`)) return;
+        if (!await askConfirm({
+          icon: '🗑️', title: 'Hapus job ini?', text: `"${j.title}" beserta videonya dihapus dari server. Tidak bisa dibatalkan.`, ok: 'Hapus', danger: true,
+        })) return;
         await act(j, 'delete', {}, 'Dihapus');
         if (modalJobId === j.id) closeModal();
       }, 'ghost danger');
@@ -250,10 +267,57 @@ function hubApp() {
     document.body.classList.add('no-scroll');
   }
 
+  function showModal(node) {
+    modalJobId = null;
+    modalUpdate = null;
+    $('modalBody').replaceChildren(node);
+    $('modal').classList.add('modal-sm');
+    $('modal').hidden = false;
+    document.body.classList.add('no-scroll');
+  }
+
+  /**
+   * Dialog konfirmasi bergaya modal Hub (pengganti dialog bawaan browser). Tampil di atas modal lain.
+   * @returns {Promise<boolean>}
+   */
+  function askConfirm({ title, text, ok = 'Ya', cancel = 'Batal', danger = false, icon = '' }) {
+    return new Promise((resolve) => {
+      const prevFocus = document.activeElement;
+      const okBtn = h('button', { type: 'button', class: danger ? 'danger-fill' : 'primary' }, ok);
+      const cancelBtn = h('button', { type: 'button', class: 'ghost' }, cancel);
+      const layer = h('div', { class: 'modal modal-sm confirm-layer', role: 'dialog', 'aria-modal': 'true' },
+        h('div', { class: 'modal-card' },
+          h('button', { type: 'button', class: 'modal-close', 'aria-label': 'Tutup', onclick: () => done(false) }, '✕'),
+          h('div', { class: 'confirm-modal' },
+            h('h2', {}, icon ? `${icon} ${title}` : title),
+            ...(Array.isArray(text) ? text : [text]).filter(Boolean).map((t) => (typeof t === 'string' ? h('p', {}, t) : t)),
+            h('div', { class: 'actions' }, cancelBtn, okBtn))));
+      const onKey = (e) => {
+        if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); done(false); }
+        else if (e.key === 'Enter' && document.activeElement !== cancelBtn) { e.stopPropagation(); e.preventDefault(); done(true); }
+      };
+      function done(v) {
+        window.removeEventListener('keydown', onKey, true);
+        layer.remove();
+        if ($('modal').hidden) document.body.classList.remove('no-scroll');
+        prevFocus?.focus?.();
+        resolve(v);
+      }
+      okBtn.addEventListener('click', () => done(true));
+      cancelBtn.addEventListener('click', () => done(false));
+      layer.addEventListener('click', (e) => e.target === layer && done(false));
+      window.addEventListener('keydown', onKey, true);
+      document.body.append(layer);
+      document.body.classList.add('no-scroll');
+      okBtn.focus();
+    });
+  }
+
   function closeModal() {
     const v = $('modalBody').querySelector('video');
     if (v) v.pause();
     $('modal').hidden = true;
+    $('modal').classList.remove('modal-sm');
     $('modalBody').replaceChildren();
     modalJobId = null;
     modalUpdate = null;
@@ -555,11 +619,12 @@ function hubApp() {
 
   const studio = { meta: null, sessions: [], drafts: new Map(), pending: new Map() };
   const STEPS = ['Ide', 'Naskah', 'Audio .wav', 'Preview', 'Final'];
+  const FINAL_TEXT = 'Preview sudah oke. Render versi final.';
   const QUICK = [
     ['👍 Lanjut', 'Oke, lanjut.'],
     ['✏️ Revisi', 'Revisi: '],
     ['🎬 Render preview', 'Audio sudah lengkap. Lanjutkan sampai render preview.'],
-    ['🎞️ Render final', 'Preview sudah oke. Render versi final.'],
+    ['🎞️ Render final', FINAL_TEXT],
     ['📊 Status render', 'Bagaimana status render-nya? Cek log dan file hasilnya.'],
   ];
 
@@ -600,6 +665,39 @@ function hubApp() {
     return studio.sessions;
   }
 
+  // --- Generate Video: pilih dari nol (Studio) atau render final (antrean Render Hub) ---
+  function buildGenerate(view) {
+    $('topActions').replaceChildren();
+    const scratchInfo = h('span', { class: 'muted small' });
+    const finalInfo = h('span', { class: 'muted small' });
+    view.append(h('section', { class: 'gen-grid' },
+      h('a', { class: 'skill-card gen-card', href: '#/scratch' },
+        h('span', { class: 'skill-emoji big' }, '✨'),
+        h('b', {}, 'Generate from Scratch'),
+        h('span', { class: 'muted' }, 'Mulai dari ide. Pilih jenis video (Rani & Reno, Explainer 3D, Horor, Pixel, …), lalu Claude menulis naskah, kamu kirim audio .wav, revisi lewat chat, sampai preview jadi.'),
+        scratchInfo,
+        h('span', { class: 'skill-go' }, 'Buka →')),
+      h('a', { class: 'skill-card gen-card', href: '#/final' },
+        h('span', { class: 'skill-emoji big' }, '🎞️'),
+        h('b', {}, 'Render Final Video'),
+        h('span', { class: 'muted' }, 'Render versi final di server (GPU), lalu publish ke Facebook. Upload zip hasil hub:pack, atau kirim langsung dari proyek di Generate from Scratch.'),
+        finalInfo,
+        h('span', { class: 'skill-go' }, 'Buka →'))));
+
+    function update() {
+      const active = state.jobs.filter((j) => ACTIVE.includes(j.status)).length;
+      const ready = state.jobs.filter((j) => j.status === 'RENDERED' && !j.posted_at).length;
+      finalInfo.textContent = [active ? `${active} sedang diproses` : 'Antrean kosong', ready ? `${ready} siap publish` : ''].filter(Boolean).join(' · ');
+      const running = studio.sessions.filter((x) => x.status === 'running').length;
+      scratchInfo.textContent = studio.sessions.length
+        ? `${studio.sessions.length} proyek${running ? ` · ${running} sedang dikerjakan` : ''}`
+        : 'Belum ada proyek';
+    }
+    update();
+    loadStudioSessions().then(() => route === 'generate' && update()).catch(() => { });
+    return { update };
+  }
+
   function buildAgent(view, args = []) {
     const [mode, param] = args;
     if (mode === 'new' && param) return buildStudioNew(view, param);
@@ -613,16 +711,21 @@ function hubApp() {
 
   // --- beranda Studio: pilih skill + daftar proyek ---
   function buildStudioHome(view) {
-    $('pageTitle').textContent = 'AI Agent · Studio';
     const reload = h('button', { class: 'ghost small', onclick: () => paint(true) }, '↻ Muat ulang');
     $('topActions').replaceChildren(reload);
     const skillsBox = h('section', { class: 'skill-grid' });
-    const listBox = h('section', { class: 'card' });
+    const listBox = h('div');
+    const countEl = h('span', { class: 'muted small' });
+    const searchEl = h('input', { type: 'search', class: 'search', placeholder: 'Cari judul proyek…', 'aria-label': 'Cari judul proyek' });
+    searchEl.addEventListener('input', () => paintList());
+    const listCard = h('section', { class: 'card' },
+      h('div', { class: 'card-head' }, h('div', { class: 'row' }, h('b', {}, 'Semua proyek'), countEl), searchEl),
+      listBox);
     const warn = h('div');
     view.append(
       warn,
       h('h2', { class: 'section-title' }, 'Buat video baru'), skillsBox,
-      h('h2', { class: 'section-title' }, 'Proyek'), listBox,
+      h('h2', { class: 'section-title' }, 'Riwayat proyek'), listCard,
     );
     skillsBox.append(loadingCard('Memuat skill…'));
 
@@ -630,12 +733,15 @@ function hubApp() {
       reload.disabled = true;
       try {
         const [meta] = await Promise.all([loadStudioMeta(force), loadStudioSessions()]);
-        if (route !== 'agent') return;
+        if (route !== 'scratch') return;
         const warns = [];
         if (!meta.skills.length) warns.push(['Tidak ada skill di ', h('code', {}, `${meta.root}/.claude/skills`), '. Jalankan ', h('code', {}, 'bash fbpro-sync.sh'), ' dari laptop.']);
         if (!meta.instances.list.length) warns.push(['Belum ada akun Claude di ', h('code', {}, '~/claude-instances'), ' server.']);
+        if (meta.provider?.mode === 'gateway') {
+          warns.push([`Studio memakai gateway API `, h('code', {}, meta.provider.host), meta.provider.model ? [' · model ', h('code', {}, meta.provider.model)] : '', '. Proyek lama tetap bisa dilanjutkan.']);
+        }
         warn.replaceChildren(...warns.map((w) => h('p', { class: 'hint small' }, '⚠️ ', ...w)));
-        skillsBox.replaceChildren(...meta.skills.map((s) => h('a', { class: 'skill-card', href: `#/agent/new/${s.id}` },
+        skillsBox.replaceChildren(...meta.skills.map((s) => h('a', { class: 'skill-card', href: `#/scratch/new/${s.id}` },
           h('span', { class: 'skill-emoji' }, s.emoji),
           h('b', {}, s.label),
           h('span', { class: 'muted small' }, s.blurb),
@@ -649,20 +755,22 @@ function hubApp() {
     }
 
     function paintList() {
-      const list = studio.sessions;
+      const q = searchEl.value.trim().toLowerCase();
+      const all = studio.sessions;
+      const list = q ? all.filter((x) => String(x.title || '').toLowerCase().includes(q)) : all;
+      countEl.textContent = q ? `${list.length} dari ${all.length} proyek` : `${all.length} proyek`;
       listBox.replaceChildren(
-        h('div', { class: 'card-head' }, h('b', {}, 'Semua proyek'), h('span', { class: 'muted small' }, `${list.length} proyek`)),
         list.length
           ? h('div', { class: 'project-list' }, list.map((s) => {
             const k = skillOf(s.skill);
-            return h('a', { class: 'project-row', href: `#/agent/p/${s.id}` },
+            return h('a', { class: 'project-row', href: `#/scratch/p/${s.id}` },
               h('span', { class: 'project-emoji' }, k.emoji),
               h('div', { class: 'grow' },
                 h('div', { class: 'row' }, h('b', { class: 'clip' }, s.title), sessionBadge(s)),
                 h('span', { class: 'muted small clip' }, `${k.label} · ${fmtAgo(s.updatedAt)}${s.fileCount ? ` · ${s.fileCount} file` : ''}`),
                 s.preview ? h('span', { class: 'small clip project-preview' }, s.preview.replace(/[`*]+/g, '')) : null));
           }))
-          : h('p', { class: 'muted small empty' }, 'Belum ada proyek. Pilih jenis video di atas untuk mulai.'),
+          : h('p', { class: 'muted small empty' }, q ? `Tidak ada proyek dengan judul "${searchEl.value.trim()}".` : 'Belum ada proyek. Pilih jenis video di atas untuk mulai.'),
       );
     }
 
@@ -670,14 +778,14 @@ function hubApp() {
     const timer = setInterval(async () => {
       if (document.hidden) return;
       await loadStudioSessions().catch(() => { });
-      if (route === 'agent') paintList();
+      if (route === 'scratch') paintList();
     }, 5000);
     return { update() { }, destroy: () => clearInterval(timer) };
   }
 
   // --- form ide untuk skill tertentu ---
   function buildStudioNew(view, skillId) {
-    $('topActions').replaceChildren(h('a', { class: 'small', href: '#/agent' }, '← Semua proyek'));
+    $('topActions').replaceChildren(h('a', { class: 'small', href: '#/scratch' }, '← Semua proyek'));
     view.append(loadingCard('Memuat…'));
     (async () => {
       let meta;
@@ -687,10 +795,10 @@ function hubApp() {
         view.replaceChildren(h('p', { class: 'small err' }, err.message));
         return;
       }
-      if (route !== 'agent') return;
+      if (route !== 'scratch') return;
       const k = meta.skills.find((s) => s.id === skillId);
       if (!k) {
-        view.replaceChildren(h('section', { class: 'card agent-empty' }, h('b', {}, `Skill "${skillId}" tidak ditemukan`), h('a', { href: '#/agent' }, '← Kembali')));
+        view.replaceChildren(h('section', { class: 'card agent-empty' }, h('b', {}, `Skill "${skillId}" tidak ditemukan`), h('a', { href: '#/scratch' }, '← Kembali')));
         return;
       }
       $('pageTitle').textContent = `${k.emoji} ${k.label}`;
@@ -711,7 +819,7 @@ function hubApp() {
           try {
             const r = await api('/api/studio/sessions', { skill: skillId, idea: idea.value, instanceId: inst?.value });
             studio.drafts.delete(`new:${skillId}`);
-            location.hash = `#/agent/p/${r.session.id}`;
+            location.hash = `#/scratch/p/${r.session.id}`;
           } catch (err) {
             notice(err.message, 'err');
             btn.disabled = false;
@@ -763,6 +871,8 @@ function hubApp() {
       type: 'button',
       class: 'chip small',
       onclick: () => {
+        // skill yang didukung Render Hub: render final lewat antrean Render Video, bukan oleh Claude
+        if (t === FINAL_TEXT && s?.final?.hub) return openFinalModal();
         text.value = t;
         text.dispatchEvent(new Event('input'));
         text.focus();
@@ -780,7 +890,7 @@ function hubApp() {
     view.append(h('div', { class: 'studio-layout' },
       h('div', { class: 'studio-main' }, head, h('section', { class: 'card studio-chat' }, msgs, live, form)),
       filesBox), fileInput);
-    $('topActions').replaceChildren(h('a', { class: 'small', href: '#/agent' }, '← Semua proyek'));
+    $('topActions').replaceChildren(h('a', { class: 'small', href: '#/scratch' }, '← Semua proyek'));
     msgs.append(loadingCard('Memuat proyek…'));
 
     const autoGrow = () => {
@@ -970,15 +1080,62 @@ function hubApp() {
           h('span', { class: 'agent-avatar' }, k.emoji),
           h('div', { class: 'grow' },
             h('b', { class: 'clip' }, s.title),
-            h('span', { class: 'muted small' }, `${k.label} · akun ${s.instanceId} · dibuat ${fmtDate(new Date(s.createdAt).toISOString())}${s.costUsd ? ` · $${s.costUsd.toFixed(2)}` : ''}`)),
+            h('span', { class: 'muted small' }, `${k.label} · ${s.provider && s.provider !== 'langganan' ? `via ${s.provider}` : `akun ${s.instanceId}`} · dibuat ${fmtDate(new Date(s.createdAt).toISOString())}${s.costUsd ? ` · $${s.costUsd.toFixed(2)}` : ''}`)),
           sessionBadge(s)),
         h('div', { class: 'actions' },
+          finalAction(running),
           running
             ? h('button', { class: 'small danger', onclick: stop }, '■ Hentikan')
             : h('button', { class: 'ghost small danger', onclick: remove }, 'Hapus proyek')),
       );
       const need = k.audio?.length ? ['🎙️ Audio yang dibutuhkan: ', ...k.audio.flatMap((a, i) => [i ? ', ' : '', h('code', {}, a)]), ' · klik 📎 atau tarik file ke sini'] : [];
       audioHint.replaceChildren(...need);
+    }
+
+    function finalAction(running) {
+      const f = s.final || {};
+      if (!f.hub) return null;
+      if (f.jobId) return h('a', { class: 'btn ghost small', href: '#/final', title: 'Lihat di Render Final Video' }, `🎞️ Render Video · job #${f.jobId}`);
+      if (!f.preview || running) return null;
+      return h('button', { class: 'small primary', onclick: openFinalModal }, '🎞️ Render final');
+    }
+
+    function openFinalModal() {
+      if (!s) return;
+      const f = s.final || {};
+      if (s.status === 'running') return notice('Claude masih bekerja. Tunggu sampai selesai.', 'err');
+      const err = h('p', { class: 'small err', hidden: true });
+      const cancel = h('button', { type: 'button', class: 'ghost', onclick: closeModal }, 'Batal');
+      const ok = h('button', { type: 'button', class: 'primary' }, 'Ya, masukkan ke Render Video');
+      ok.addEventListener('click', async () => {
+        ok.disabled = true;
+        cancel.disabled = true;
+        ok.textContent = 'Membungkus proyek (hub:pack)…';
+        err.hidden = true;
+        try {
+          const r = await api(`/api/studio/sessions/${id}/final`, {});
+          s = r.session;
+          closeModal();
+          await refresh(true);
+          location.hash = '#/final';
+          notice(`🎞️ "${r.job.title}" masuk antrean Render Video sebagai job #${r.job.id}`);
+        } catch (e) {
+          err.textContent = e.message;
+          err.hidden = false;
+          ok.disabled = false;
+          cancel.disabled = false;
+          ok.textContent = 'Coba lagi';
+        }
+      });
+      showModal(h('div', { class: 'confirm-modal' },
+        h('h2', {}, '🎞️ Render final di Render Video?'),
+        h('p', {}, 'Proyek ', h('code', {}, f.slug || '(slug belum diketahui)'), ' akan dibungkus dengan ', h('code', {}, 'hub:pack'),
+          ' lalu dimasukkan ke antrean ', h('b', {}, 'Render Final Video'), '. Di sana video dirender 1080×1920 memakai GPU server, lalu bisa dipublish ke Facebook atau diantrekan.'),
+        f.preview ? null : h('p', { class: 'hint small' }, '⚠️ Belum ada video preview di proyek ini. Sebaiknya cek preview dulu.'),
+        f.jobId ? h('p', { class: 'hint small' }, `Proyek ini pernah dikirim sebagai job #${f.jobId}.`) : null,
+        err,
+        h('div', { class: 'actions' }, cancel, ok)));
+      ok.focus();
     }
 
     function paintFiles() {
@@ -1047,7 +1204,7 @@ function hubApp() {
         apply((await api(`/api/studio/sessions/${id}`)).session);
       } catch (err) {
         if (/tidak ditemukan/i.test(err.message)) {
-          msgs.replaceChildren(h('div', { class: 'agent-empty' }, h('b', {}, 'Proyek tidak ditemukan'), h('a', { href: '#/agent' }, '← Semua proyek')));
+          msgs.replaceChildren(h('div', { class: 'agent-empty' }, h('b', {}, 'Proyek tidak ditemukan'), h('a', { href: '#/scratch' }, '← Semua proyek')));
           return;
         }
         schedule();
@@ -1055,17 +1212,23 @@ function hubApp() {
     }
 
     async function stop() {
-      if (!confirm('Hentikan proses Claude sekarang? Pekerjaan yang sudah tersimpan tetap ada.')) return;
+      if (!await askConfirm({
+        icon: '■', title: 'Hentikan Claude?', text: 'Proses yang sedang berjalan dihentikan. Pekerjaan yang sudah tersimpan tetap ada, dan kamu bisa melanjutkan lewat chat.', ok: 'Hentikan', cancel: 'Kembali', danger: true,
+      })) return;
       await api(`/api/studio/sessions/${id}/stop`, {}).catch((e) => notice(e.message, 'err'));
       setTimeout(poll, 600);
     }
 
     async function remove() {
-      if (!confirm(`Hapus proyek "${s.title}" dari daftar? Riwayat chat dan audio di inbox ikut terhapus. File di contents/ TIDAK dihapus.`)) return;
+      if (!await askConfirm({
+        icon: '🗑️', title: 'Hapus proyek?',
+        text: [`"${s.title}" dihapus dari daftar. Riwayat chat dan audio di inbox ikut terhapus.`, h('p', { class: 'hint small' }, 'File hasil di contents/ (naskah, video) TIDAK dihapus.')],
+        ok: 'Hapus proyek', danger: true,
+      })) return;
       try {
         await api(`/api/studio/sessions/${id}/delete`, {});
         notice('Proyek dihapus', 'ok');
-        location.hash = '#/agent';
+        location.hash = '#/scratch';
       } catch (err) {
         notice(err.message, 'err');
       }
@@ -1073,7 +1236,7 @@ function hubApp() {
 
     Promise.all([loadStudioMeta().catch(() => null), api(`/api/studio/sessions/${id}`)])
       .then(([, r]) => apply(r.session, true))
-      .catch((err) => msgs.replaceChildren(h('div', { class: 'agent-empty' }, h('b', {}, err.message), h('a', { href: '#/agent' }, '← Semua proyek'))));
+      .catch((err) => msgs.replaceChildren(h('div', { class: 'agent-empty' }, h('b', {}, err.message), h('a', { href: '#/scratch' }, '← Semua proyek'))));
     paintChips();
     requestAnimationFrame(autoGrow);
 
@@ -1087,41 +1250,30 @@ function hubApp() {
     };
   }
 
-  // ---------- submenu AI Agent di sidebar: daftar skill ----------
-  const agentNavLink = document.querySelector('.nav a[data-route="agent"]');
-  let agentSubmenuEl = null;
-
+  // ---------- sidebar: badge proyek Studio yang sedang dikerjakan ----------
   function renderAgentSubmenu() {
-    if (!agentSubmenuEl) return;
-    const hash = location.hash;
+    const el = $('scratchBadge');
+    if (!el) return;
     const running = studio.sessions.filter((x) => x.status === 'running').length;
-    if (!studio.meta) {
-      agentSubmenuEl.replaceChildren(h('span', { class: 'muted small' }, 'Memuat skill…'));
-      return;
-    }
-    agentSubmenuEl.replaceChildren(
-      ...studio.meta.skills.map((k) => h('a', {
-        class: `agent-room-item${hash === `#/agent/new/${k.id}` ? ' active' : ''}`,
-        href: `#/agent/new/${k.id}`,
-        title: k.blurb,
-      }, `${k.emoji} ${k.label}`)),
-      h('a', { class: `agent-room-item${hash === '#/agent' || hash.startsWith('#/agent/p/') ? ' active' : ''}`, href: '#/agent' },
-        '📁 Semua proyek', running ? h('span', { class: 'nav-badge' }, running) : null),
-    );
+    el.hidden = !running;
+    el.textContent = running;
   }
-
-  if (agentNavLink) {
-    agentSubmenuEl = h('div', { class: 'agent-submenu' }, h('span', { class: 'muted small' }, 'Memuat skill…'));
-    agentNavLink.insertAdjacentElement('afterend', agentSubmenuEl);
-    loadStudioMeta().catch((err) => agentSubmenuEl.replaceChildren(h('span', { class: 'muted small' }, `Studio: ${err.message}`)));
-    loadStudioSessions().catch(() => { });
-  }
+  loadStudioSessions().catch(() => { });
 
   // ---------- router & polling ----------
   function go() {
-    const [name, ...args] = (location.hash.replace(/^#\/?/, '') || 'dashboard').split('/').map(decodeURIComponent);
+    let [name, ...args] = (location.hash.replace(/^#\/?/, '') || 'dashboard').split('/').map(decodeURIComponent);
+    if (ALIASES[name]) {
+      const fixed = `#/${[ALIASES[name], ...args].map(encodeURIComponent).join('/')}`;
+      history.replaceState(null, '', fixed);
+      name = ALIASES[name];
+    }
     route = ROUTES[name] ? name : 'dashboard';
-    for (const a of document.querySelectorAll('.nav > a')) a.classList.toggle('on', a.dataset.route === route);
+    const group = ROUTES[route].group;
+    for (const a of document.querySelectorAll('.nav a[data-route]')) {
+      a.classList.toggle('on', a.dataset.route === route);
+      a.classList.toggle('parent-on', a.dataset.route === group);
+    }
     renderAgentSubmenu();
     $('pageTitle').textContent = ROUTES[route].title;
     document.title = `${ROUTES[route].title} · Render Hub`;
@@ -1145,6 +1297,8 @@ function hubApp() {
       const activeCount = state.jobs.filter((j) => ACTIVE.includes(j.status)).length;
       $('navBadge').hidden = !activeCount;
       $('navBadge').textContent = activeCount;
+      $('genBadge').hidden = !activeCount;
+      $('genBadge').textContent = activeCount;
       $('session').textContent = `Sesi sampai ${fmtDate(state.session.expiresAt)}${state.drive ? '' : ' · ⚠️ Drive belum terhubung'}`;
       if (first) return go();
       if (force || sig !== lastSig) {
@@ -1171,7 +1325,9 @@ function hubApp() {
   $('scrim').addEventListener('click', closeSidebar);
 
   $('logoutAll').addEventListener('click', async () => {
-    if (!confirm('Keluarkan SEMUA sesi (termasuk browser ini)?')) return;
+    if (!await askConfirm({
+      icon: '🔒', title: 'Logout semua sesi?', text: 'Semua browser yang sedang login dikeluarkan, termasuk browser ini. Login lagi memakai token hari ini (/token di bot).', ok: 'Logout semua', danger: true,
+    })) return;
     await api('/api/logout-all', {}).catch(() => { });
     location.href = '/';
   });

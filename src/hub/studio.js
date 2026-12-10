@@ -3,7 +3,7 @@
 // yang berjalan di folder proyek FBPRO di server, dengan riwayat chat tersimpan di disk.
 import { spawn as nodeSpawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { extname, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { CLAUDE_BIN, ensureWorkspaceTrusted, killTree, listClaudeInstances, resolveInstanceDir } from './claudeAgent.js';
@@ -87,6 +87,9 @@ function frontmatter(text) {
 }
 
 /** Daftar skill dari <root>/.claude/skills/<id>/SKILL.md */
+// Skill yang hasilnya bisa dirender final oleh Render Hub (format zip 'explain', lihat bundle.js)
+export const HUB_SKILLS = new Set(['explain-video']);
+
 export function readSkills(root) {
   const dir = join(root, '.claude', 'skills');
   if (!existsSync(dir)) return [];
@@ -175,6 +178,30 @@ export function summarizeTool(name, input = {}, root = '') {
 /**
  * opts: { root, dataDir, instance, model, maxRunning, timeoutMs, onFinish(session, info), spawn, claudeBin }
  */
+/**
+ * Cadangan harian riwayat Studio: salin semua <id>.json ke <backupDir>/<YYYY-MM-DD>/ (sekali per hari),
+ * simpan `keep` hari terakhir. Tidak pernah menyentuh file aslinya.
+ */
+export function backupSessions(dataDir, backupDir, keep = 14) {
+  try {
+    if (!existsSync(dataDir)) return null;
+    const files = readdirSync(dataDir).filter((f) => f.endsWith('.json'));
+    if (!files.length) return null;
+    const day = new Date().toISOString().slice(0, 10);
+    const target = join(backupDir, day);
+    if (!existsSync(target)) {
+      mkdirSync(target, { recursive: true });
+      for (const f of files) copyFileSync(join(dataDir, f), join(target, f));
+    }
+    const days = readdirSync(backupDir).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
+    for (const d of days.slice(0, Math.max(0, days.length - keep))) rmSync(join(backupDir, d), { recursive: true, force: true });
+    return target;
+  } catch (err) {
+    console.error('[studio] backup riwayat gagal:', err.message);
+    return null;
+  }
+}
+
 export function createStudio(opts) {
   const root = resolve(opts.root);
   const dataDir = resolve(opts.dataDir);
@@ -202,6 +229,13 @@ export function createStudio(opts) {
     if (saveTimers.has(s.id)) return;
     saveTimers.set(s.id, setTimeout(() => saveNow(s), 400));
   }
+
+  // Gateway API (mis. ANTHROPIC_BASE_URL pihak ketiga). Kosong = langganan Claude di ~/claude-instances.
+  const gateway = opts.gateway?.baseUrl && opts.gateway?.apiKey ? opts.gateway : null;
+  const GATEWAY_ID = 'gateway';
+  const gatewayDir = join(dataDir, 'claude-config'); // config Claude Code untuk proyek baru tanpa akun langganan
+
+  backupSessions(dataDir, opts.backupDir || join(dataDir, '..', 'studio-backups'), opts.backupKeep ?? 14);
 
   // muat sesi lama; yang tadinya berjalan berarti terputus karena Hub restart
   for (const f of readdirSync(dataDir)) {
@@ -236,8 +270,45 @@ export function createStudio(opts) {
 
   function instances() {
     const list = instancesFn();
+    // mode gateway tanpa akun langganan: satu "akun" virtual
+    if (gateway && !list.length) return { list: [GATEWAY_ID], default: GATEWAY_ID };
     const def = opts.instance && list.includes(opts.instance) ? opts.instance : list[0] || '';
     return { list, default: def };
+  }
+
+  /** Info provider untuk UI; API key TIDAK pernah dikirim. */
+  function provider() {
+    if (!gateway) return { mode: 'subscription' };
+    let host = gateway.baseUrl;
+    try { host = new URL(gateway.baseUrl).host; } catch { /* biarkan apa adanya */ }
+    return { mode: 'gateway', host, model: opts.model || null };
+  }
+
+  /** Folder config Claude Code untuk sesi ini. Sesi lama tetap memakai folder akunnya agar --resume menemukan transkripnya. */
+  function configDirFor(s) {
+    const dir = s.instanceId === GATEWAY_ID ? null : instanceDirFn(s.instanceId);
+    if (dir) return dir;
+    if (gateway) {
+      mkdirSync(gatewayDir, { recursive: true });
+      return gatewayDir;
+    }
+    return null;
+  }
+
+  function envFor() {
+    const env = { ...process.env };
+    if (gateway) {
+      // token OAuth/kunci lain di environment bot bisa mengalahkan kunci gateway
+      delete env.ANTHROPIC_AUTH_TOKEN;
+      env.ANTHROPIC_BASE_URL = gateway.baseUrl;
+      env.ANTHROPIC_API_KEY = gateway.apiKey;
+      if (gateway.smallModel) {
+        env.ANTHROPIC_DEFAULT_HAIKU_MODEL = gateway.smallModel;
+        env.ANTHROPIC_SMALL_FAST_MODEL = gateway.smallModel;
+      }
+      env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
+    }
+    return env;
   }
 
   function summary(s) {
@@ -251,13 +322,34 @@ export function createStudio(opts) {
       createdAt: s.createdAt,
       updatedAt: s.updatedAt,
       instanceId: s.instanceId,
+      provider: s.provider || null,
       preview: lastText ? oneLine(lastText.text, 160) : '',
       fileCount: s.files.length,
     };
   }
 
+  // slug proyek = folder contents/<slug>/ yang paling sering disebut di berkas hasil
+  function slugOf(s) {
+    const count = new Map();
+    for (const f of s.files) {
+      const m = /^contents\/([a-z0-9][a-z0-9-]{0,80})\//.exec(f.path);
+      if (m) count.set(m[1], (count.get(m[1]) || 0) + 1);
+    }
+    return [...count.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+  }
+
+  function finalInfo(s) {
+    const slug = slugOf(s);
+    return {
+      slug,
+      hub: HUB_SKILLS.has(s.skill), // skill yang bisa dirender oleh Render Hub
+      preview: s.files.some((f) => !f.missing && /-preview\.mp4$/i.test(f.path)),
+      jobId: s.finalJobId || null,
+    };
+  }
+
   function view(s) {
-    return { ...summary(s), idea: s.idea, messages: s.messages, files: s.files, runStartedAt: s.runStartedAt || null, costUsd: s.costUsd || 0 };
+    return { ...summary(s), idea: s.idea, messages: s.messages, files: s.files, runStartedAt: s.runStartedAt || null, costUsd: s.costUsd || 0, final: finalInfo(s) };
   }
 
   function getOr404(id) {
@@ -310,7 +402,7 @@ export function createStudio(opts) {
   function run(s, prompt) {
     if (running.has(s.id)) throw new StudioError(409, 'Claude masih mengerjakan proyek ini');
     if (running.size >= maxRunning) throw new StudioError(429, `Sudah ada ${running.size} proyek yang sedang dikerjakan. Tunggu salah satunya selesai.`);
-    const configDir = instanceDirFn(s.instanceId);
+    const configDir = configDirFor(s);
     if (!configDir) throw new StudioError(409, `Instance Claude '${s.instanceId}' tidak ditemukan di server`);
     if (!existsSync(join(root, '.claude', 'skills', s.skill))) throw new StudioError(409, `Skill '${s.skill}' tidak ada di ${root}`);
     if (!opts.spawn) ensureWorkspaceTrusted(configDir, root);
@@ -331,7 +423,7 @@ export function createStudio(opts) {
       detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'],
       env: {
-        ...process.env,
+        ...envFor(),
         CLAUDE_CONFIG_DIR: configDir,
         BASH_DEFAULT_TIMEOUT_MS: '600000',
         BASH_MAX_TIMEOUT_MS: '1800000',
@@ -342,6 +434,7 @@ export function createStudio(opts) {
     s.status = 'running';
     s.error = null;
     s.runStartedAt = Date.now();
+    s.provider = gateway ? provider().host : 'langganan';
     saveNow(s);
 
     const startedAt = Date.now();
@@ -469,7 +562,9 @@ export function createStudio(opts) {
     if (!skills().some((k) => k.id === skill)) throw new StudioError(400, `Skill '${skill}' tidak dikenal`);
     const inst = instances();
     const chosen = instanceId || inst.default;
-    if (!chosen || !inst.list.includes(chosen)) throw new StudioError(409, 'Belum ada instance Claude di server (~/claude-instances)');
+    if (!chosen || !inst.list.includes(chosen)) {
+      throw new StudioError(409, 'Belum ada instance Claude di server (~/claude-instances) dan gateway (STUDIO_BASE_URL + STUDIO_API_KEY) belum diisi');
+    }
     const now = Date.now();
     const s = {
       id: randomUUID(),
@@ -565,6 +660,16 @@ export function createStudio(opts) {
     return { path: `inbox/${id}/${name}`, name, size };
   }
 
+  /** Catat bahwa proyek sudah masuk antrean Render Video (dipanggil server setelah hub:pack). */
+  function markFinal(id, { jobId, slug, warnings = [] }) {
+    const s = getOr404(id);
+    s.finalJobId = jobId;
+    const extra = warnings.map((w) => ` ⚠️ ${w}`).join('');
+    pushMsg(s, { role: 'system', text: `🎬 ${slug} dibungkus (hub:pack) dan masuk antrean Render Video sebagai job #${jobId}.${extra}` });
+    saveNow(s);
+    return view(s);
+  }
+
   function resolveFile(rel) {
     const full = safeProjectPath(root, rel);
     if (!full || !existsSync(full) || !statSync(full).isFile()) throw new StudioError(404, 'File tidak ditemukan');
@@ -575,6 +680,7 @@ export function createStudio(opts) {
     root,
     skills,
     instances,
+    provider,
     list: () => [...sessions.values()].sort((a, b) => b.updatedAt - a.updatedAt).map(summary),
     get: (id) => view(getOr404(id)),
     create,
@@ -583,6 +689,8 @@ export function createStudio(opts) {
     remove,
     saveUpload,
     resolveFile,
+    markFinal,
+    finalInfo: (id) => finalInfo(getOr404(id)),
     isRunning: (id) => running.has(id),
     stopAll() {
       for (const ctl of running.values()) {
