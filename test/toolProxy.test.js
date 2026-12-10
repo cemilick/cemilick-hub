@@ -147,3 +147,14 @@ test('proxy: perintah dalam blok kode markdown -> diminta ulang sekali; penginga
   await proxy.close();
   gw.close();
 });
+
+test('parseToolText: format tool call DeepSeek (｜DSML｜) juga dikenali', () => {
+  const text = 'Saya jalankan.\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="Bash">\n<｜DSML｜ parameter name="command" string="true">echo studio-ok-$((7000+731))</｜DSML｜ parameter>\n<｜DSML｜ parameter name="timeout" string="false">60000</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>';
+  const { content, stopReason } = parseToolText(text, TOOLS);
+  assert.equal(stopReason, 'tool_use');
+  assert.equal(content[0].text, 'Saya jalankan.');
+  assert.deepEqual(content[1].input, { command: 'echo studio-ok-$((7000+731))', timeout: 60000 });
+  // terpotong di tengah parameter
+  const cut = parseToolText('<｜DSML｜ invoke name="Bash">\n<｜DSML｜ parameter name="command" string="true">ls -la', TOOLS);
+  assert.equal(cut.content[0].input.command, 'ls -la');
+});

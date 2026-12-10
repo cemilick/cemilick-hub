@@ -2,6 +2,10 @@
 // bisa menjalankan perintah/membuat file seperti di akun langganan.
 //   npm run studio:check            -> cek API + Claude Code (dengan dan tanpa header beta)
 //   npm run studio:check -- --api   -> hanya cek API (lebih cepat, tanpa Claude Code)
+//   npm run studio:check -- --list  -> daftar model yang tersedia di gateway
+//   npm run studio:check -- --try claude-opus-4-8,claude-sonnet-5   -> bandingkan beberapa model (cepat)
+//   npm run studio:check -- --try all                               -> bandingkan semua model gateway
+//   npm run studio:check -- --model claude-opus-4-8                 -> cek lengkap dengan model lain (tanpa ubah .env)
 // API key TIDAK pernah dicetak.
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -13,7 +17,11 @@ import { gatewayEnv } from '../src/hub/studio.js';
 import { parseToolText, startToolProxy, upstreamBody } from '../src/hub/toolProxy.js';
 
 const gw = config.studio.gateway;
-const model = config.studio.model;
+const argVal = (name) => {
+  const i = process.argv.indexOf(name);
+  return i > 0 && process.argv[i + 1] && !process.argv[i + 1].startsWith('--') ? process.argv[i + 1] : '';
+};
+const model = argVal('--model') || config.studio.model;
 const ok = (t) => console.log(`  ✅ ${t}`);
 const bad = (t) => console.log(`  ❌ ${t}`);
 const info = (t) => console.log(`  · ${t}`);
@@ -204,7 +212,71 @@ async function claudeChecks() {
   await proxy.close();
 }
 
-await apiChecks();
-if (!process.argv.includes('--api')) await claudeChecks();
-console.log(failures ? `\n${failures} masalah ditemukan${XML ? ' (yang menentukan di mode xml: cek nomor 3)' : ''}. Lihat README (Studio > Gateway) untuk solusinya.` : '\nSemua cek lulus.');
+async function listModels() {
+  const r = await fetch(`${gw.baseUrl}/v1/models`, { headers, signal: AbortSignal.timeout(30_000) });
+  if (!r.ok) throw new Error(`/v1/models HTTP ${r.status}`);
+  return ((await r.json()).data || []).map((m) => ({ id: m.id, name: m.display_name || '' }));
+}
+
+/** Uji cepat satu model: waktu, format <function_calls> lewat pengingat proxy, tool native, sidik format DeepSeek. */
+async function tryModel(id) {
+  const out = { id, ok: false, secs: null, notes: [] };
+  const BASH = { name: 'Bash', description: 'Run a bash command.', input_schema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } };
+  const post = async (b) => {
+    const r = await fetch(`${gw.baseUrl}/v1/messages`, { method: 'POST', headers, body: JSON.stringify({ ...b, stream: false }), signal: AbortSignal.timeout(TIMEOUT_MS) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(`HTTP ${r.status} ${String(j.error?.message || JSON.stringify(j)).slice(0, 120)}`);
+    return j;
+  };
+  try {
+    const { body: pb, tools: pt } = upstreamBody({ model: id, max_tokens: 300, system: 'You are a coding agent.', tools: [BASH], messages: [{ role: 'user', content: 'Run this with the Bash tool: echo studio-ok' }] });
+    const t0 = Date.now();
+    const j = await post(pb);
+    out.secs = (Date.now() - t0) / 1000;
+    const text = (j.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('');
+    const use = parseToolText(text, pt).content.find((c) => c.type === 'tool_use');
+    out.ok = Boolean(use && /echo studio-ok/.test(String(use.input.command)));
+    out.notes.push(out.ok ? 'format xml OK' : `format xml GAGAL ("${text.replace(/\s+/g, ' ').slice(0, 60)}")`);
+    if (/\uFF5CDSML\uFF5C/.test(text)) out.notes.push('format DeepSeek');
+  } catch (err) {
+    out.notes.push(`error: ${timeoutMsg(err)}`);
+    return out;
+  }
+  try {
+    const j = await post({ model: id, max_tokens: 200, tools: [BASH], messages: [{ role: 'user', content: 'Use the Bash tool to run: echo studio-ok' }] });
+    const text = (j.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('');
+    if ((j.content || []).some((c) => c.type === 'tool_use')) out.notes.push('TOOL NATIVE didukung');
+    if (/\uFF5CDSML\uFF5C/.test(text) && !out.notes.includes('format DeepSeek')) out.notes.push('format DeepSeek');
+    if (j.model && j.model !== id) out.notes.push(`dijawab sebagai ${j.model}`);
+  } catch (err) {
+    out.notes.push(`cek native: ${timeoutMsg(err)}`);
+  }
+  return out;
+}
+
+if (process.argv.includes('--list')) {
+  const ids = await listModels();
+  console.log(`\n${ids.length} model di ${host}:`);
+  for (const m of ids) console.log(`  ${m.id}${m.name && m.name !== m.id ? `  (${m.name})` : ''}${m.id === config.studio.model ? '  <- STUDIO_MODEL' : ''}`);
+  console.log('\nBandingkan: npm run studio:check -- --try <id1>,<id2>   atau   --try all');
+} else if (argVal('--try')) {
+  const want = argVal('--try');
+  const ids = want === 'all' ? (await listModels()).map((m) => m.id) : want.split(',').map((x) => x.trim()).filter(Boolean);
+  console.log(`\nMenguji ${ids.length} model (tiap model 2 request, maks. ${TIMEOUT_MS / 1000} dtk per request)…`);
+  const rows = [];
+  for (const id of ids) {
+    step(id);
+    const r = await waiting(tryModel(id));
+    rows.push(r);
+    console.log(`  ${r.ok ? '✅' : '❌'} ${id}  ${r.secs != null ? `${r.secs.toFixed(1)} dtk` : '-'}  · ${r.notes.join(' · ')}`);
+  }
+  const good = rows.filter((r) => r.ok).sort((a, b) => a.secs - b.secs);
+  console.log(good.length
+    ? `\nLolos format tool (tercepat dulu): ${good.map((r) => `${r.id} (${r.secs.toFixed(1)} dtk)`).join(', ')}\nLanjut cek lengkap: npm run studio:check -- --model ${good[0].id}`
+    : '\nTidak ada model yang lolos format tool.');
+} else {
+  await apiChecks();
+  if (!process.argv.includes('--api')) await claudeChecks();
+  console.log(failures ? `\n${failures} masalah ditemukan${XML ? ' (yang menentukan di mode xml: cek nomor 3)' : ''}. Lihat README (Studio > Gateway) untuk solusinya.` : '\nSemua cek lulus.');
 process.exitCode = failures ? 1 : 0;
+}

@@ -120,9 +120,9 @@ function coerce(raw, schema) {
   return v;
 }
 
-const INVOKE_RE = /<(?:antml:)?invoke\s+name="([^"]+)"\s*>([\s\S]*?)<\/(?:antml:)?invoke>/g;
-const PARAM_RE = /<(?:antml:)?parameter\s+name="([^"]+)"\s*>([\s\S]*?)<\/(?:antml:)?parameter>/g;
-const CALLS_OPEN_RE = /<(?:antml:)?function_calls>|<(?:antml:)?invoke\s+name="/;
+const INVOKE_RE = /<(?:antml:|｜DSML｜\s*)?invoke\s+name="([^"]+)"[^>]*>([\s\S]*?)<\/(?:antml:|｜DSML｜\s*)?invoke>/gu;
+const PARAM_RE = /<(?:antml:|｜DSML｜\s*)?parameter\s+name="([^"]+)"[^>]*>([\s\S]*?)<\/(?:antml:|｜DSML｜\s*)?parameter>/gu;
+const CALLS_OPEN_RE = /<(?:antml:|｜DSML｜\s*)?(?:function_)?calls>|<(?:antml:|｜DSML｜\s*)?invoke\s+name="/u;
 
 /**
  * Urai teks jawaban gateway -> blok content Anthropic. tools: definisi tool dari request (untuk tipe parameter).
@@ -136,7 +136,9 @@ export function parseToolText(text, tools = []) {
   const content = before ? [{ type: 'text', text: before }] : [];
   // stop sequence </function_calls> bisa memotong penutup; tambahkan bila invoke terakhir belum ditutup
   let body = text.slice(open);
-  if (/<(?:antml:)?invoke\s+name="[^"]+"\s*>(?![\s\S]*<\/(?:antml:)?invoke>)/.test(body)) body += '</invoke>';
+  if (/<(?:antml:|｜DSML｜\s*)?invoke\s+name="[^"]+"[^>]*>(?![\s\S]*<\/(?:antml:|｜DSML｜\s*)?invoke>)/u.test(body)) body += '</invoke>';
+  // parameter terakhir terpotong (stop sequence/max token): tutup juga
+  if (/<(?:antml:|｜DSML｜\s*)?parameter\s+name="[^"]+"[^>]*>(?:(?!<\/(?:antml:|｜DSML｜\s*)?parameter>)[\s\S])*<\/(?:antml:|｜DSML｜\s*)??invoke>$/u.test(body)) body = body.replace(/<\/(?:antml:|｜DSML｜\s*)??invoke>$/u, '</parameter></invoke>');
   for (const m of body.matchAll(INVOKE_RE)) {
     const props = schemas.get(m[1]) || {};
     const input = {};
