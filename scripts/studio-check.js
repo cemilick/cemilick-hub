@@ -17,6 +17,10 @@ const ok = (t) => console.log(`  ✅ ${t}`);
 const bad = (t) => console.log(`  ❌ ${t}`);
 const info = (t) => console.log(`  · ${t}`);
 let failures = 0;
+const TIMEOUT_MS = Number(process.env.CHECK_TIMEOUT_MS) || 90_000;
+const step = (t) => console.log(`  … ${t}`);
+const timeoutMsg = (err) => (err.name === 'TimeoutError' || err.name === 'AbortError'
+  ? `tidak ada jawaban dalam ${TIMEOUT_MS / 1000} detik (gateway menggantung)` : err.message);
 const fail = (t) => { failures += 1; bad(t); };
 
 if (!gw.baseUrl || !gw.apiKey) {
@@ -46,7 +50,7 @@ const body = (stream) => JSON.stringify({
 async function apiChecks() {
   console.log('\n1) API gateway');
   try {
-    const r = await fetch(`${gw.baseUrl}/v1/models`, { headers });
+    const r = await fetch(`${gw.baseUrl}/v1/models`, { headers, signal: AbortSignal.timeout(30_000) });
     if (r.ok) {
       const ids = ((await r.json()).data || []).map((m) => m.id);
       ok(`/v1/models: ${ids.length} model`);
@@ -62,8 +66,11 @@ async function apiChecks() {
   }
 
   try {
-    const r = await fetch(`${gw.baseUrl}/v1/messages`, { method: 'POST', headers, body: body(false) });
+    step(`tool use non-stream (model ${testModel})…`);
+    const t0 = Date.now();
+    const r = await fetch(`${gw.baseUrl}/v1/messages`, { method: 'POST', headers, body: body(false), signal: AbortSignal.timeout(TIMEOUT_MS) });
     const j = await r.json().catch(() => ({}));
+    info(`jawaban dalam ${((Date.now() - t0) / 1000).toFixed(1)} dtk`);
     if (!r.ok) fail(`/v1/messages (tool, non-stream) HTTP ${r.status}: ${JSON.stringify(j).slice(0, 300)}`);
     else {
       const use = (j.content || []).find((c) => c.type === 'tool_use');
@@ -71,13 +78,16 @@ async function apiChecks() {
       else fail(`gateway tidak mengembalikan tool_use (stop_reason ${j.stop_reason}). Gateway membuang "tools": Claude Code tidak akan bisa menjalankan apa pun.`);
     }
   } catch (err) {
-    fail(`/v1/messages: ${err.message}`);
+    fail(`/v1/messages (tool, non-stream): ${timeoutMsg(err)}`);
   }
 
   // Claude Code selalu streaming: tool_use harus datang sebagai content_block_start + input_json_delta
   try {
-    const r = await fetch(`${gw.baseUrl}/v1/messages`, { method: 'POST', headers, body: body(true) });
+    step('tool use streaming (cara Claude Code)…');
+    const t0 = Date.now();
+    const r = await fetch(`${gw.baseUrl}/v1/messages`, { method: 'POST', headers, body: body(true), signal: AbortSignal.timeout(TIMEOUT_MS) });
     const text = await r.text();
+    info(`jawaban dalam ${((Date.now() - t0) / 1000).toFixed(1)} dtk`);
     if (!r.ok) fail(`/v1/messages (tool, stream) HTTP ${r.status}: ${text.slice(0, 300)}`);
     else {
       const start = /"type":\s*"content_block_start"[^\n]*"type":\s*"tool_use"/.test(text);
@@ -88,7 +98,7 @@ async function apiChecks() {
       else fail(`format streaming tidak dikenali: ${text.slice(0, 200)}`);
     }
   } catch (err) {
-    fail(`stream: ${err.message}`);
+    fail(`/v1/messages (tool, stream): ${timeoutMsg(err)}`);
   }
 }
 
@@ -125,9 +135,10 @@ async function claudeChecks() {
   console.log('\n2) Claude Code lewat gateway (perintah: echo studio-ok-7731)');
   for (const betas of [false, true]) {
     const label = betas ? 'header beta AKTIF' : 'header beta dimatikan (default Studio)';
+    step(`${label}: menjalankan Claude Code (maks. 3 menit)…`);
     const r = await claudeRun(betas);
     if (!r.init) {
-      fail(`${label}: Claude Code tidak mulai (exit ${r.code}). ${r.err.trim().slice(-300)}`);
+      fail(`${label}: Claude Code tidak mulai (exit ${r.code ?? 'dihentikan setelah 3 menit'}). ${r.err.trim().slice(-300)}`);
       continue;
     }
     info(`${label}: model ${r.init.model}, tool dimuat ${r.init.tools?.length ?? '?'}${r.init.tools?.includes('Bash') ? ' (termasuk Bash)' : ' (TANPA Bash)'}`);
