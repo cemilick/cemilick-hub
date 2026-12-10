@@ -152,10 +152,25 @@ export function parseToolText(text, tools = []) {
 
 const SHELL_FENCE_RE = /```(?:bash|sh|shell|zsh|console|powershell|ps1|cmd)?\s*\n[\s\S]*?```/i;
 /** Model menulis perintah sebagai blok kode, bukan <function_calls>: minta ulang sekali. */
+// "Saya baca skill dan cek kondisi file dulu." lalu berhenti: mengumumkan tindakan tanpa memanggil tool
+const INTENT_RE = new RegExp([
+  String.raw`\b(?:saya|aku|kita)\s+(?:akan\s+|mau\s+|perlu\s+|coba\s+)?(?:baca|membaca|cek|mengecek|periksa|memeriksa|lihat|melihat|jalankan|menjalankan|buat|membuat|tulis|menulis|mulai|memulai|muat|memuat|siapkan|menyiapkan|render|build|impor|import|perbaiki|memperbaiki|ubah|mengubah|cari|mencari|panggil|memanggil|eksekusi)\b`,
+  String.raw`\b(?:mulai|pertama|berikut(?:nya)?)\s*(?:,|:)?\s*(?:saya|aku|kita)\b`,
+  String.raw`\bdulu\s*[.!:…]*\s*$`,
+  String.raw`\b(?:let me|i'll|i will|let's|first,? i|now i(?:'ll| will)|i'm going to)\b`,
+].join('|'), 'i');
+
+/** 'code' = perintah ditulis sebagai blok kode; 'intent' = mengumumkan tindakan tanpa tool call; null = jawaban biasa. */
 export function needsToolRetry(text, tools) {
-  return tools.length > 0 && !CALLS_OPEN_RE.test(text) && SHELL_FENCE_RE.test(text);
+  if (!tools.length || CALLS_OPEN_RE.test(text)) return null;
+  if (SHELL_FENCE_RE.test(text)) return 'code';
+  // hanya jawaban pendek yang berakhir dengan niat (bukan laporan panjang / pertanyaan ke user)
+  const t = text.trim();
+  if (t && t.length <= 600 && !/\?\s*$/.test(t) && INTENT_RE.test(t.split(/\n\s*\n/).at(-1))) return 'intent';
+  return null;
 }
 export const RETRY_PROMPT = 'Perintah di atas TIDAK dijalankan karena ditulis sebagai blok kode markdown. Jangan menulis hasilnya sendiri. Tulis ulang sekarang HANYA sebagai blok <function_calls> dengan <invoke name="Bash"> (atau tool lain yang sesuai), lalu berhenti.';
+export const INTENT_PROMPT = 'Kamu menulis akan melakukan sesuatu, tetapi TIDAK memanggil tool apa pun, jadi tidak ada yang dijalankan. Lakukan sekarang: tulis blok <function_calls> untuk langkah tersebut (mis. Read/Glob/Bash/Skill), lalu berhenti dan tunggu <function_results>. Jangan mengulang pengumuman.';
 
 /** Bangun body request ke gateway dari request Claude Code. */
 /** Pengingat singkat format tool; ditempel di pesan user terakhir karena sebagian gateway mengabaikan/memotong system prompt. */
@@ -322,13 +337,20 @@ export function startToolProxy({ baseUrl, apiKey, log = () => { }, fetchImpl = f
       let up;
       try {
         up = await call(body);
-        if (!up.nativeBlocks.length && needsToolRetry(up.text, tools)) {
-          log('model menulis perintah sebagai blok kode; minta ulang dalam format <function_calls>');
+        const why = up.nativeBlocks.length ? null : needsToolRetry(up.text, tools);
+        if (why) {
+          log(why === 'code'
+            ? 'model menulis perintah sebagai blok kode; minta ulang dalam format <function_calls>'
+            : 'model mengumumkan tindakan tanpa memanggil tool; minta ulang dalam format <function_calls>');
           const retry = await call({
             ...body,
-            messages: [...body.messages, { role: 'assistant', content: up.text }, { role: 'user', content: `${RETRY_PROMPT}\n\n${toolReminder(tools)}` }],
+            messages: [...body.messages, { role: 'assistant', content: up.text }, { role: 'user', content: `${why === 'code' ? RETRY_PROMPT : INTENT_PROMPT}\n\n${toolReminder(tools)}` }],
           });
           if (retry.nativeBlocks.length || CALLS_OPEN_RE.test(retry.text)) {
+            // pertahankan pengumuman awal sebagai teks pembuka bila jawaban ulang langsung tool call
+            if (why === 'intent' && !retry.nativeBlocks.length && !retry.text.slice(0, retry.text.search(CALLS_OPEN_RE)).trim()) {
+              retry.text = `${up.text.trim()}\n${retry.text}`;
+            }
             retry.usage = {
               input_tokens: (up.usage.input_tokens || 0) + (retry.usage.input_tokens || 0),
               output_tokens: (up.usage.output_tokens || 0) + (retry.usage.output_tokens || 0),

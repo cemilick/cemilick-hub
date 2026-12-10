@@ -22,6 +22,19 @@ const argVal = (name) => {
   return i > 0 && process.argv[i + 1] && !process.argv[i + 1].startsWith('--') ? process.argv[i + 1] : '';
 };
 const model = argVal('--model') || config.studio.model;
+// `npm run studio:check --try x` (tanpa "--") membuat npm memakan opsinya: beri tahu, jangan diam-diam cek model default
+{
+  const eaten = ['try', 'model', 'list', 'api'].filter((k) => process.env[`npm_config_${k}`] !== undefined);
+  const flagVals = new Set(['--try', '--model'].map(argVal).filter(Boolean));
+  const stray = process.argv.slice(2).filter((a) => !a.startsWith('--') && !flagVals.has(a));
+  if (eaten.length || stray.length) {
+    console.log(`Opsi tidak terbaca${eaten.length ? ` (--${eaten.join(', --')} diambil npm)` : ''}${stray.length ? `; argumen lepas: ${stray.join(' ')}` : ''}.`);
+    console.log('Pakai "--" setelah nama skrip dan kutip ID yang berisi spasi, mis.:');
+    console.log('  npm run studio:check -- --try "🚀 CLAUDE SONNET 5.5,claude-opus-4-8"');
+    console.log('  npm run studio:check -- --model "claude-opus-4-8"');
+    process.exit(2);
+  }
+}
 const ok = (t) => console.log(`  ✅ ${t}`);
 const bad = (t) => console.log(`  ❌ ${t}`);
 const info = (t) => console.log(`  · ${t}`);
