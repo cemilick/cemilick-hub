@@ -258,7 +258,7 @@ test('gateway: env ANTHROPIC_*, kunci tidak bocor ke UI, sesi lama tetap di fold
 
   // 2) Hub restart dengan gateway aktif
   process.env.ANTHROPIC_AUTH_TOKEN = 'oauth-lama';
-  const gw = { baseUrl: 'https://gw.example', apiKey: 'cr-live-RAHASIA', smallModel: 'claude-haiku-x' };
+  const gw = { baseUrl: 'https://gw.example', apiKey: 'cr-live-RAHASIA', smallModel: 'claude-haiku-x', tools: 'native' };
   const { studio, calls } = studioWith(root, ok, { gateway: gw, model: 'claude-sonnet-x' });
   delete process.env.ANTHROPIC_AUTH_TOKEN;
   assert.equal(studio.get(old.id).messages.length, before.get(old.id).messages.length, 'riwayat lama termuat');
@@ -282,7 +282,7 @@ test('gateway: env ANTHROPIC_*, kunci tidak bocor ke UI, sesi lama tetap di fold
 
   const ui = JSON.stringify([studio.get(old.id), studio.list(), studio.provider(), studio.instances()]);
   assert.ok(!ui.includes('RAHASIA'), 'API key tidak boleh terkirim ke browser');
-  assert.deepEqual(studio.provider(), { mode: 'gateway', host: 'gw.example', model: 'claude-sonnet-x' });
+  assert.deepEqual(studio.provider(), { mode: 'gateway', host: 'gw.example', model: 'claude-sonnet-x', tools: 'native' });
   assert.equal(studio.get(old.id).provider, 'gw.example');
 });
 
@@ -293,6 +293,7 @@ test('gateway tanpa akun langganan: proyek baru memakai folder config sendiri', 
     instances: () => [],
     instanceDir: () => null,
   });
+  await studio.ready();
   const s = studio.create({ skill: 'explain-video', idea: 'Baru' });
   await until(() => !studio.isRunning(s.id));
   assert.equal(s.instanceId, 'gateway');
@@ -318,4 +319,20 @@ test('backup harian riwayat Studio: disalin sekali per hari, simpan N hari terak
   const { readdirSync } = await import('node:fs');
   assert.equal(readdirSync(bak).length, 2);
   assert.ok(existsSync(join(data, 'a.json')), 'file asli tidak disentuh');
+});
+
+test('gateway mode xml: Claude Code lewat proxy lokal, kunci gateway tidak masuk ke proses Claude', async () => {
+  const root = project();
+  const ok = () => ({ lines: [{ type: 'system', subtype: 'init' }, { type: 'result', subtype: 'success', result: 'ok' }] });
+  const gw = { baseUrl: 'https://gw.example', apiKey: 'cr-live-RAHASIA', tools: 'xml' };
+  const { studio, calls } = studioWith(root, ok, { gateway: gw, model: 'claude-sonnet-x' });
+  await studio.ready();
+  const s = studio.create({ skill: 'explain-video', idea: 'Lewat proxy' });
+  await until(() => !studio.isRunning(s.id));
+  const env = calls[0].opts.env;
+  assert.match(env.ANTHROPIC_BASE_URL, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.match(env.ANTHROPIC_API_KEY, /^local-/);
+  assert.ok(!JSON.stringify(env).includes('RAHASIA'), 'kunci asli hanya di proxy');
+  assert.equal(studio.provider().tools, 'xml');
+  studio.stopAll();
 });

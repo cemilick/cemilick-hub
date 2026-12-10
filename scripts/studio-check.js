@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { config } from '../src/config.js';
 import { CLAUDE_BIN, ensureWorkspaceTrusted } from '../src/hub/claudeAgent.js';
 import { gatewayEnv } from '../src/hub/studio.js';
+import { startToolProxy } from '../src/hub/toolProxy.js';
 
 const gw = config.studio.gateway;
 const model = config.studio.model;
@@ -19,16 +20,25 @@ const info = (t) => console.log(`  · ${t}`);
 let failures = 0;
 const TIMEOUT_MS = Number(process.env.CHECK_TIMEOUT_MS) || 90_000;
 const step = (t) => console.log(`  … ${t}`);
+/** Cetak "masih menunggu" tiap 10 dtk selama promise berjalan (agar jelas skrip tidak macet). */
+async function waiting(promise) {
+  const t0 = Date.now();
+  const iv = setInterval(() => console.log(`    masih menunggu gateway… ${Math.round((Date.now() - t0) / 1000)} dtk (batas ${TIMEOUT_MS / 1000})`), 10_000);
+  try { return await promise; } finally { clearInterval(iv); }
+}
 const timeoutMsg = (err) => (err.name === 'TimeoutError' || err.name === 'AbortError'
   ? `tidak ada jawaban dalam ${TIMEOUT_MS / 1000} detik (gateway menggantung)` : err.message);
 const fail = (t) => { failures += 1; bad(t); };
+// mode xml (default): tool use native gateway boleh gagal, karena proxy yang menerjemahkan
+const XML = gw.tools !== 'native';
+const nfail = XML ? (t) => console.log(`  ⚠️ ${t} (wajar di mode xml: proxy yang menerjemahkan)`) : fail;
 
 if (!gw.baseUrl || !gw.apiKey) {
   console.log('STUDIO_BASE_URL / STUDIO_API_KEY belum diisi: Studio memakai akun langganan, tidak ada gateway untuk dicek.');
   process.exit(1);
 }
 const host = (() => { try { return new URL(gw.baseUrl).host; } catch { return gw.baseUrl; } })();
-console.log(`Gateway ${host} · model ${model || '(kosong: default Claude Code)'} · small ${gw.smallModel || '-'} · beta ${gw.betas ? 'aktif' : 'dimatikan'}`);
+console.log(`Gateway ${host} · model ${model || '(kosong: default Claude Code)'} · small ${gw.smallModel || '-'} · beta ${gw.betas ? 'aktif' : 'dimatikan'} · tool ${XML ? 'xml (proxy penerjemah)' : 'native'}`);
 if (/\/v1$/.test(gw.baseUrl)) fail('STUDIO_BASE_URL berakhiran /v1. Claude Code menambah /v1/messages sendiri: hapus /v1.');
 if (!model) info('STUDIO_MODEL kosong: Claude Code memakai ID model bawaannya, yang mungkin tidak dikenal gateway. Isi dengan ID dari daftar model gateway.');
 
@@ -68,14 +78,16 @@ async function apiChecks() {
   try {
     step(`tool use non-stream (model ${testModel})…`);
     const t0 = Date.now();
-    const r = await fetch(`${gw.baseUrl}/v1/messages`, { method: 'POST', headers, body: body(false), signal: AbortSignal.timeout(TIMEOUT_MS) });
-    const j = await r.json().catch(() => ({}));
+    const { r, j } = await waiting((async () => {
+      const r = await fetch(`${gw.baseUrl}/v1/messages`, { method: 'POST', headers, body: body(false), signal: AbortSignal.timeout(TIMEOUT_MS) });
+      return { r, j: await r.json().catch(() => ({})) };
+    })());
     info(`jawaban dalam ${((Date.now() - t0) / 1000).toFixed(1)} dtk`);
     if (!r.ok) fail(`/v1/messages (tool, non-stream) HTTP ${r.status}: ${JSON.stringify(j).slice(0, 300)}`);
     else {
       const use = (j.content || []).find((c) => c.type === 'tool_use');
       if (use) ok(`tool use non-stream jalan: ${use.name}(${JSON.stringify(use.input)}) · model ${j.model}`);
-      else fail(`gateway tidak mengembalikan tool_use (stop_reason ${j.stop_reason}). Gateway membuang "tools": Claude Code tidak akan bisa menjalankan apa pun.`);
+      else nfail(`gateway tidak mengembalikan tool_use (stop_reason ${j.stop_reason}). Gateway membuang "tools": Claude Code tidak akan bisa menjalankan apa pun.`);
     }
   } catch (err) {
     fail(`/v1/messages (tool, non-stream): ${timeoutMsg(err)}`);
@@ -85,29 +97,31 @@ async function apiChecks() {
   try {
     step('tool use streaming (cara Claude Code)…');
     const t0 = Date.now();
-    const r = await fetch(`${gw.baseUrl}/v1/messages`, { method: 'POST', headers, body: body(true), signal: AbortSignal.timeout(TIMEOUT_MS) });
-    const text = await r.text();
+    const { r, text } = await waiting((async () => {
+      const r = await fetch(`${gw.baseUrl}/v1/messages`, { method: 'POST', headers, body: body(true), signal: AbortSignal.timeout(TIMEOUT_MS) });
+      return { r, text: await r.text() };
+    })());
     info(`jawaban dalam ${((Date.now() - t0) / 1000).toFixed(1)} dtk`);
     if (!r.ok) fail(`/v1/messages (tool, stream) HTTP ${r.status}: ${text.slice(0, 300)}`);
     else {
       const start = /"type":\s*"content_block_start"[^\n]*"type":\s*"tool_use"/.test(text);
       const delta = /input_json_delta/.test(text);
       if (start && delta) ok('tool use streaming jalan (content_block_start tool_use + input_json_delta)');
-      else if (start) fail('streaming memulai tool_use tetapi tanpa input_json_delta: argumen tool hilang.');
-      else if (/text_delta/.test(text)) fail('streaming hanya mengirim teks, tanpa tool_use: gateway tidak meneruskan tool use saat streaming.');
-      else fail(`format streaming tidak dikenali: ${text.slice(0, 200)}`);
+      else if (start) nfail('streaming memulai tool_use tetapi tanpa input_json_delta: argumen tool hilang.');
+      else if (/text_delta/.test(text)) nfail('streaming hanya mengirim teks, tanpa tool_use: gateway tidak meneruskan tool use saat streaming.');
+      else nfail(`format streaming tidak dikenali: ${text.slice(0, 200)}`);
     }
   } catch (err) {
     fail(`/v1/messages (tool, stream): ${timeoutMsg(err)}`);
   }
 }
 
-function claudeRun(betas) {
+function claudeRun(makeEnv) {
   return new Promise((resolve) => {
     const work = mkdtempSync(join(tmpdir(), 'studio-check-'));
     const cfg = mkdtempSync(join(tmpdir(), 'studio-check-cfg-'));
     ensureWorkspaceTrusted(cfg, work);
-    const env = { ...gatewayEnv(process.env, { ...gw, betas }, model), CLAUDE_CONFIG_DIR: cfg };
+    const env = { ...makeEnv(), CLAUDE_CONFIG_DIR: cfg };
     const child = spawn(CLAUDE_BIN, ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits',
       '--allowedTools', 'Bash,Write,Read'], { cwd: work, env, stdio: ['pipe', 'pipe', 'pipe'] });
     let out = '';
@@ -127,29 +141,37 @@ function claudeRun(betas) {
       const ran = events.some((e) => e.type === 'user' && JSON.stringify(e.message?.content || '').includes('studio-ok-7731'));
       resolve({ code, init, uses, result, ran, err });
     });
-    child.stdin.end('Jalankan perintah bash berikut dengan tool Bash, lalu balas dengan outputnya saja: echo studio-ok-7731');
+    child.stdin.end('Jalankan perintah bash berikut dengan tool Bash, lalu balas dengan outputnya saja: echo studio-ok-$((7000+731))');
   });
 }
 
+function report(label, r, f) {
+  if (!r.init) return f(`${label}: Claude Code tidak mulai (exit ${r.code ?? 'dihentikan setelah 3 menit'}). ${r.err.trim().slice(-300)}`);
+  info(`${label}: model ${r.init.model}, tool dimuat ${r.init.tools?.length ?? '?'}${r.init.tools?.includes('Bash') ? ' (termasuk Bash)' : ' (TANPA Bash)'}`);
+  if (r.result?.is_error) return f(`${label}: error ${String(r.result.result || r.result.subtype).slice(0, 300)}`);
+  if (r.ran) return ok(`${label}: Bash BENAR-BENAR dijalankan (${r.uses.length} tool call), hasilnya dikirim balik ke model`);
+  if (r.uses.length) return f(`${label}: tool dipanggil tetapi hasilnya tidak sampai (${r.uses.map((u) => u.name).join(', ')})`);
+  return f(`${label}: Claude hanya menjawab teks tanpa menjalankan tool. Balasan: ${String(r.result?.result || '').slice(0, 200)}`);
+}
+
 async function claudeChecks() {
-  console.log('\n2) Claude Code lewat gateway (perintah: echo studio-ok-7731)');
+  console.log('\n2) Claude Code langsung ke gateway (tool native)');
   for (const betas of [false, true]) {
-    const label = betas ? 'header beta AKTIF' : 'header beta dimatikan (default Studio)';
+    const label = betas ? 'native, header beta AKTIF' : 'native, header beta dimatikan';
     step(`${label}: menjalankan Claude Code (maks. 3 menit)…`);
-    const r = await claudeRun(betas);
-    if (!r.init) {
-      fail(`${label}: Claude Code tidak mulai (exit ${r.code ?? 'dihentikan setelah 3 menit'}). ${r.err.trim().slice(-300)}`);
-      continue;
-    }
-    info(`${label}: model ${r.init.model}, tool dimuat ${r.init.tools?.length ?? '?'}${r.init.tools?.includes('Bash') ? ' (termasuk Bash)' : ' (TANPA Bash)'}`);
-    if (r.result?.is_error) fail(`${label}: error ${String(r.result.result || r.result.subtype).slice(0, 300)}`);
-    else if (r.ran) ok(`${label}: Bash dijalankan (${r.uses.length} tool call) ✓ bisa eksekusi seperti instance`);
-    else if (r.uses.length) fail(`${label}: tool dipanggil tetapi hasilnya tidak sampai (${r.uses.map((u) => u.name).join(', ')})`);
-    else fail(`${label}: Claude hanya menjawab teks tanpa menjalankan tool. Balasan: ${String(r.result?.result || '').slice(0, 200)}`);
+    report(label, await waiting(claudeRun(() => gatewayEnv(process.env, { ...gw, betas }, model))), nfail);
   }
+
+  console.log('\n3) Claude Code lewat proxy penerjemah (mode xml: gateway berpikir, Claude Code menjalankan)');
+  const proxy = startToolProxy({ baseUrl: gw.baseUrl, apiKey: gw.apiKey, log: (t) => info(`proxy: ${t}`) });
+  const url = await proxy.ready;
+  const label = 'xml via proxy';
+  step(`${label}: menjalankan Claude Code (maks. 3 menit)…`);
+  report(label, await waiting(claudeRun(() => gatewayEnv(process.env, { ...gw, baseUrl: url, apiKey: proxy.token }, model))), XML ? fail : (t) => console.log(`  ⚠️ ${t}`));
+  await proxy.close();
 }
 
 await apiChecks();
 if (!process.argv.includes('--api')) await claudeChecks();
-console.log(failures ? `\n${failures} masalah ditemukan. Lihat README (Studio > Gateway) untuk solusinya.` : '\nSemua cek lulus.');
+console.log(failures ? `\n${failures} masalah ditemukan${XML ? ' (yang menentukan di mode xml: cek nomor 3)' : ''}. Lihat README (Studio > Gateway) untuk solusinya.` : '\nSemua cek lulus.');
 process.exitCode = failures ? 1 : 0;

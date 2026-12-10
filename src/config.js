@@ -88,6 +88,10 @@ export const config = {
       opusModel: process.env.STUDIO_OPUS_MODEL?.trim() || '',
       // Header beta eksperimental Claude Code sering ditolak/dibuang gateway pihak ketiga -> tool hilang. Default: dimatikan.
       betas: /^(1|true|yes|on)$/i.test(process.env.STUDIO_GATEWAY_BETAS?.trim() || ''),
+      // xml   : gateway tanpa tool use native (mis. claudespro). Proxy lokal menerjemahkan <invoke> <-> tool_use;
+      //         gateway yang berpikir, Claude Code di server yang menjalankan tool.
+      // native: gateway mendukung tool use Anthropic secara langsung.
+      tools: process.env.STUDIO_GATEWAY_TOOLS?.trim().toLowerCase() === 'native' ? 'native' : 'xml',
     },
   },
   schedule: {

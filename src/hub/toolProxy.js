@@ -1,0 +1,343 @@
+import { createServer } from 'node:http';
+import { randomBytes } from 'node:crypto';
+
+// Proxy penerjemah tool untuk gateway yang tidak mendukung tool use native (mis. claudespro).
+//
+//   Claude Code (eksekutor) --tools native--> proxy --teks <function_calls>--> gateway (otak)
+//   Claude Code <--tool_use native-- proxy <--teks <invoke ...>-- gateway
+//
+// - Definisi tool ditulis ke system prompt; field "tools" tidak dikirim ke gateway.
+// - Riwayat tool_use/tool_result diubah menjadi teks <function_calls>/<function_results>.
+// - Jawaban gateway diurai: blok <invoke> menjadi tool_use asli, teks SETELAH blok terakhir dibuang
+//   (model kadang mengarang "Output: ..." sendiri). Claude Code yang benar-benar menjalankan tool.
+// - Bila gateway ternyata mengembalikan tool_use native, itu diteruskan apa adanya.
+
+const TOOL_PROMPT = (tools) => `In this environment you have access to a set of tools you can use to answer the user's question.
+You can invoke functions by writing a "<function_calls>" block like the following as part of your reply:
+<function_calls>
+<invoke name="$FUNCTION_NAME">
+<parameter name="$PARAMETER_NAME">$PARAMETER_VALUE</parameter>
+...
+</invoke>
+<invoke name="$FUNCTION_NAME2">
+...
+</invoke>
+</function_calls>
+
+String and scalar parameters should be specified as is, while lists and objects should use JSON format.
+
+Here are the functions available in JSONSchema format:
+<functions>
+${tools.map((t) => `<function>${JSON.stringify({ description: t.description || '', name: t.name, parameters: t.input_schema || {} })}</function>`).join('\n')}
+</functions>
+
+IMPORTANT tool rules:
+- To use a tool you MUST write a <function_calls> block exactly in the format above. Describing a command in prose or in a markdown code block does NOT run it.
+- After </function_calls> STOP your reply immediately. The system runs the tools and sends the results back in <function_results>. Never write, guess or simulate tool results yourself.
+- Only claim a file exists or a command succeeded after you have seen it in <function_results>.`;
+
+const esc = (v) => (typeof v === 'string' ? v : JSON.stringify(v));
+
+function toolCallsText(blocks) {
+  return `<function_calls>\n${blocks.map((b) => `<invoke name="${b.name}">\n${Object.entries(b.input || {})
+    .map(([k, v]) => `<parameter name="${k}">${esc(v)}</parameter>`).join('\n')}\n</invoke>`).join('\n')}\n</function_calls>`;
+}
+
+function resultText(block, name) {
+  const parts = Array.isArray(block.content) ? block.content : [{ type: 'text', text: String(block.content ?? '') }];
+  const text = parts.filter((p) => p.type === 'text').map((p) => p.text).join('\n');
+  const images = parts.filter((p) => p.type === 'image');
+  const body = block.is_error ? `<error>${text}</error>` : `<output>${text}</output>`;
+  return { text: `<result>\n<name>${name || 'tool'}</name>\n${body}\n</result>`, images };
+}
+
+const clean = (b) => {
+  const { cache_control, citations, ...rest } = b; // eslint-disable-line no-unused-vars
+  return rest;
+};
+
+/** Ubah pesan Claude Code (tool native) menjadi pesan teks untuk gateway. */
+export function toTextMessages(messages) {
+  const names = new Map(); // tool_use_id -> nama tool
+  const out = [];
+  for (const m of messages) {
+    if (typeof m.content === 'string') {
+      out.push({ role: m.role, content: m.content });
+      continue;
+    }
+    const content = [];
+    const uses = [];
+    const results = [];
+    const resultImages = [];
+    const flushUses = () => {
+      if (uses.length) content.push({ type: 'text', text: toolCallsText(uses.splice(0)) });
+    };
+    for (const b of m.content || []) {
+      if (b.type === 'tool_use') {
+        names.set(b.id, b.name);
+        uses.push(b);
+      } else if (b.type === 'tool_result') {
+        const r = resultText(b, names.get(b.tool_use_id));
+        results.push(r.text);
+        resultImages.push(...r.images.map(clean));
+      } else if (b.type === 'text') {
+        flushUses();
+        if (b.text) content.push({ type: 'text', text: b.text });
+      } else if (b.type === 'image' || b.type === 'document') {
+        flushUses();
+        content.push(clean(b));
+      }
+      // thinking/redacted_thinking/server tool: tidak dikirim
+    }
+    flushUses();
+    if (results.length) content.unshift({ type: 'text', text: `<function_results>\n${results.join('\n')}\n</function_results>` }, ...resultImages);
+    if (!content.length) content.push({ type: 'text', text: '(kosong)' });
+    out.push({ role: m.role, content });
+  }
+  // gateway butuh peran bergantian; gabungkan pesan berurutan dengan peran sama
+  const merged = [];
+  for (const m of out) {
+    const last = merged.at(-1);
+    const arr = (c) => (typeof c === 'string' ? [{ type: 'text', text: c }] : c);
+    if (last && last.role === m.role) last.content = [...arr(last.content), ...arr(m.content)];
+    else merged.push({ ...m });
+  }
+  return merged;
+}
+
+function coerce(raw, schema) {
+  const type = schema?.type;
+  const v = raw.replace(/^\n/, '').replace(/\n$/, '');
+  if (type === 'string') return v;
+  if (type === 'number' || type === 'integer') return Number.isFinite(Number(v)) ? Number(v) : v;
+  if (type === 'boolean') return /^true$/i.test(v.trim());
+  if (type === 'array' || type === 'object') {
+    try { return JSON.parse(v); } catch { return v; }
+  }
+  if (/^[[{]/.test(v.trim())) {
+    try { return JSON.parse(v); } catch { /* biarkan string */ }
+  }
+  return v;
+}
+
+const INVOKE_RE = /<(?:antml:)?invoke\s+name="([^"]+)"\s*>([\s\S]*?)<\/(?:antml:)?invoke>/g;
+const PARAM_RE = /<(?:antml:)?parameter\s+name="([^"]+)"\s*>([\s\S]*?)<\/(?:antml:)?parameter>/g;
+const CALLS_OPEN_RE = /<(?:antml:)?function_calls>|<(?:antml:)?invoke\s+name="/;
+
+/**
+ * Urai teks jawaban gateway -> blok content Anthropic. tools: definisi tool dari request (untuk tipe parameter).
+ * Return { content, stopReason }.
+ */
+export function parseToolText(text, tools = []) {
+  const schemas = new Map(tools.map((t) => [t.name, t.input_schema?.properties || {}]));
+  const open = text.search(CALLS_OPEN_RE);
+  if (open < 0) return { content: text.trim() ? [{ type: 'text', text }] : [], stopReason: 'end_turn' };
+  const before = text.slice(0, open).replace(/```[a-z]*\s*$/i, '').trimEnd();
+  const content = before ? [{ type: 'text', text: before }] : [];
+  // stop sequence </function_calls> bisa memotong penutup; tambahkan bila invoke terakhir belum ditutup
+  let body = text.slice(open);
+  if (/<(?:antml:)?invoke\s+name="[^"]+"\s*>(?![\s\S]*<\/(?:antml:)?invoke>)/.test(body)) body += '</invoke>';
+  for (const m of body.matchAll(INVOKE_RE)) {
+    const props = schemas.get(m[1]) || {};
+    const input = {};
+    for (const p of m[2].matchAll(PARAM_RE)) input[p[1]] = coerce(p[2], props[p[1]]);
+    content.push({ type: 'tool_use', id: `toolu_${randomBytes(12).toString('hex')}`, name: m[1], input });
+  }
+  const hasTool = content.some((c) => c.type === 'tool_use');
+  if (!hasTool && !content.length) content.push({ type: 'text', text });
+  return { content, stopReason: hasTool ? 'tool_use' : 'end_turn' };
+}
+
+/** Bangun body request ke gateway dari request Claude Code. */
+export function upstreamBody(req) {
+  const tools = Array.isArray(req.tools) ? req.tools.filter((t) => t.name && t.input_schema) : [];
+  const sys = typeof req.system === 'string' ? req.system : (req.system || []).map((b) => b.text || '').join('\n\n');
+  const system = tools.length ? `${sys}\n\n${TOOL_PROMPT(tools)}` : sys;
+  const body = {
+    model: req.model,
+    max_tokens: req.max_tokens || 8192,
+    stream: true,
+    system,
+    messages: toTextMessages(req.messages || []),
+  };
+  if (typeof req.temperature === 'number') body.temperature = req.temperature;
+  const stops = [...(req.stop_sequences || []), ...(tools.length ? ['</function_calls>'] : [])];
+  if (stops.length) body.stop_sequences = stops;
+  return { body, tools };
+}
+
+/** Baca stream SSE gateway -> { text, nativeBlocks, usage, stopReason, model }. */
+async function readUpstream(res) {
+  const type = res.headers.get('content-type') || '';
+  if (!type.includes('text/event-stream')) {
+    const j = await res.json();
+    const text = (j.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('');
+    const nativeBlocks = (j.content || []).filter((c) => c.type === 'tool_use');
+    return { text, nativeBlocks, usage: j.usage || {}, stopReason: j.stop_reason, model: j.model };
+  }
+  const decoder = new TextDecoder();
+  let buf = '';
+  let text = '';
+  const usage = {};
+  let stopReason = null;
+  let model = null;
+  const native = new Map(); // index -> { block, json }
+  const reader = res.body.getReader();
+  for (; ;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line.startsWith('data:')) continue;
+      let e;
+      try { e = JSON.parse(line.slice(5).trim()); } catch { continue; }
+      if (e.type === 'message_start') {
+        Object.assign(usage, e.message?.usage || {});
+        model = e.message?.model || model;
+      } else if (e.type === 'content_block_start' && e.content_block?.type === 'tool_use') {
+        native.set(e.index, { block: { ...e.content_block, input: {} }, json: '' });
+      } else if (e.type === 'content_block_delta') {
+        if (e.delta?.type === 'text_delta') text += e.delta.text;
+        else if (e.delta?.type === 'input_json_delta' && native.has(e.index)) native.get(e.index).json += e.delta.partial_json || '';
+      } else if (e.type === 'message_delta') {
+        Object.assign(usage, e.usage || {});
+        stopReason = e.delta?.stop_reason || stopReason;
+      } else if (e.type === 'error') {
+        const err = new Error(e.error?.message || 'error dari gateway');
+        err.upstream = e;
+        throw err;
+      }
+    }
+  }
+  const nativeBlocks = [...native.values()].map(({ block, json }) => {
+    try { return { ...block, input: json ? JSON.parse(json) : {} }; } catch { return { ...block, input: {} }; }
+  });
+  return { text, nativeBlocks, usage, stopReason, model };
+}
+
+function sse(res, event, data) {
+  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+/**
+ * Jalankan proxy di 127.0.0.1 (port acak). Return { ready: Promise<url>, url(), token, close() }.
+ * Claude Code memakai ANTHROPIC_BASE_URL=url dan ANTHROPIC_API_KEY=token; kunci gateway asli tetap di proxy.
+ */
+export function startToolProxy({ baseUrl, apiKey, log = () => { }, fetchImpl = fetch }) {
+  const token = `local-${randomBytes(18).toString('hex')}`;
+  const upstream = baseUrl.replace(/\/+$/, '');
+  const authed = (req) => req.headers['x-api-key'] === token || req.headers.authorization === `Bearer ${token}`;
+
+  const server = createServer(async (req, res) => {
+    try {
+      if (!authed(req)) {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'token proxy salah' } }));
+      }
+      const url = new URL(req.url, 'http://x');
+      let raw = '';
+      for await (const c of req) raw += c;
+
+      if (req.method === 'POST' && url.pathname === '/v1/messages/count_tokens') {
+        // perkiraan lokal (gateway tidak wajib mendukung endpoint ini)
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ input_tokens: Math.ceil(raw.length / 3.5) }));
+      }
+      if (req.method !== 'POST' || url.pathname !== '/v1/messages') {
+        const r = await fetchImpl(`${upstream}${url.pathname}${url.search}`, {
+          method: req.method, headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+          body: req.method === 'GET' || req.method === 'HEAD' ? undefined : raw,
+        });
+        res.writeHead(r.status, { 'content-type': r.headers.get('content-type') || 'application/json' });
+        return res.end(Buffer.from(await r.arrayBuffer()));
+      }
+
+      const reqBody = JSON.parse(raw || '{}');
+      const { body, tools } = upstreamBody(reqBody);
+      const wantStream = Boolean(reqBody.stream);
+      const msgId = `msg_${randomBytes(12).toString('hex')}`;
+      let ping = null;
+      if (wantStream) {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+        sse(res, 'message_start', {
+          type: 'message_start',
+          message: { id: msgId, type: 'message', role: 'assistant', model: reqBody.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } },
+        });
+        ping = setInterval(() => sse(res, 'ping', { type: 'ping' }), 10_000); // jaga koneksi selama menunggu gateway
+      }
+      const t0 = Date.now();
+      let up;
+      try {
+        const r = await fetchImpl(`${upstream}/v1/messages`, {
+          method: 'POST',
+          headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json', accept: 'text/event-stream' },
+          body: JSON.stringify(body),
+        });
+        if (!r.ok) {
+          const detail = await r.text();
+          const err = new Error(`gateway HTTP ${r.status}: ${detail.slice(0, 500)}`);
+          err.status = r.status;
+          err.body = detail;
+          throw err;
+        }
+        up = await readUpstream(r);
+      } catch (err) {
+        clearInterval(ping);
+        log(`gagal: ${err.message}`);
+        const status = err.status && err.status >= 400 ? err.status : 502;
+        const payload = { type: 'error', error: { type: status === 429 ? 'rate_limit_error' : 'api_error', message: err.message } };
+        if (wantStream) {
+          sse(res, 'error', payload);
+          return res.end();
+        }
+        res.writeHead(status, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify(payload));
+      }
+      clearInterval(ping);
+
+      const parsed = up.nativeBlocks.length
+        ? { content: [...(up.text ? [{ type: 'text', text: up.text }] : []), ...up.nativeBlocks], stopReason: 'tool_use' }
+        : parseToolText(up.text, tools);
+      const stopReason = parsed.stopReason === 'tool_use' ? 'tool_use' : (up.stopReason === 'max_tokens' ? 'max_tokens' : 'end_turn');
+      const usage = { input_tokens: up.usage.input_tokens || 0, output_tokens: up.usage.output_tokens || 0 };
+      const toolNames = parsed.content.filter((c) => c.type === 'tool_use').map((c) => c.name);
+      log(`${reqBody.model} ${((Date.now() - t0) / 1000).toFixed(1)} dtk${toolNames.length ? ` -> tool: ${toolNames.join(', ')}` : ''}`);
+
+      if (!wantStream) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ id: msgId, type: 'message', role: 'assistant', model: reqBody.model, content: parsed.content, stop_reason: stopReason, stop_sequence: null, usage }));
+      }
+      parsed.content.forEach((block, index) => {
+        if (block.type === 'text') {
+          sse(res, 'content_block_start', { type: 'content_block_start', index, content_block: { type: 'text', text: '' } });
+          sse(res, 'content_block_delta', { type: 'content_block_delta', index, delta: { type: 'text_delta', text: block.text } });
+        } else {
+          sse(res, 'content_block_start', { type: 'content_block_start', index, content_block: { type: 'tool_use', id: block.id, name: block.name, input: {} } });
+          sse(res, 'content_block_delta', { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(block.input) } });
+        }
+        sse(res, 'content_block_stop', { type: 'content_block_stop', index });
+      });
+      sse(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null }, usage });
+      sse(res, 'message_stop', { type: 'message_stop' });
+      res.end();
+    } catch (err) {
+      log(`error proxy: ${err.message}`);
+      if (!res.headersSent) res.writeHead(500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: err.message } }));
+    }
+  });
+  server.requestTimeout = 0;
+  let url = null;
+  const ready = new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.unref(); // jangan menahan proses tetap hidup
+      url = `http://127.0.0.1:${server.address().port}`;
+      resolve(url);
+    });
+  });
+  return { ready, url: () => url, token, close: () => new Promise((r) => server.close(() => r())) };
+}

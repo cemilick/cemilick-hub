@@ -1,0 +1,113 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { parseToolText, startToolProxy, toTextMessages, upstreamBody } from '../src/hub/toolProxy.js';
+
+const TOOLS = [
+  { name: 'Bash', description: 'run', input_schema: { type: 'object', properties: { command: { type: 'string' }, timeout: { type: 'number' } } } },
+  { name: 'Write', description: 'write', input_schema: { type: 'object', properties: { file_path: { type: 'string' }, content: { type: 'string' } } } },
+  { name: 'TodoWrite', description: 'todo', input_schema: { type: 'object', properties: { todos: { type: 'array' } } } },
+];
+
+test('parseToolText: <invoke> jadi tool_use, tipe parameter mengikuti schema, output karangan dibuang', () => {
+  const text = `Saya jalankan dulu.
+<function_calls>
+<invoke name="Bash">
+<parameter name="command">echo studio-ok</parameter>
+<parameter name="timeout">60000</parameter>
+</invoke>
+<invoke name="TodoWrite">
+<parameter name="todos">[{"content":"a","status":"pending"}]</parameter>
+</invoke>
+</function_calls>
+
+Output:
+\`\`\`
+studio-ok
+\`\`\``;
+  const { content, stopReason } = parseToolText(text, TOOLS);
+  assert.equal(stopReason, 'tool_use');
+  assert.equal(content[0].text, 'Saya jalankan dulu.');
+  assert.deepEqual(content[1].input, { command: 'echo studio-ok', timeout: 60000 });
+  assert.deepEqual(content[2].input.todos, [{ content: 'a', status: 'pending' }]);
+  assert.equal(content.length, 3, 'teks "Output:" karangan model tidak diteruskan');
+
+  // dipotong stop sequence: </invoke> dan </function_calls> hilang
+  const cut = parseToolText('<function_calls>\n<invoke name="Write">\n<parameter name="file_path">a.txt</parameter>\n<parameter name="content">baris1\nbaris2</parameter>\n', TOOLS);
+  assert.deepEqual(cut.content[0].input, { file_path: 'a.txt', content: 'baris1\nbaris2' });
+
+  assert.deepEqual(parseToolText('Halo saja', TOOLS), { content: [{ type: 'text', text: 'Halo saja' }], stopReason: 'end_turn' });
+});
+
+test('toTextMessages + upstreamBody: tool_use/tool_result jadi teks, tools tidak dikirim ke gateway', () => {
+  const msgs = toTextMessages([
+    { role: 'user', content: 'buat file' },
+    { role: 'assistant', content: [{ type: 'thinking', thinking: 'x' }, { type: 'text', text: 'oke' }, { type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'ls' } }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: [{ type: 'text', text: 'a.txt' }] }, { type: 'text', text: 'lanjut', cache_control: { type: 'ephemeral' } }] },
+  ]);
+  assert.equal(msgs[1].content[1].text.includes('<invoke name="Bash">\n<parameter name="command">ls</parameter>'), true);
+  assert.ok(!JSON.stringify(msgs[1]).includes('thinking'));
+  assert.match(msgs[2].content[0].text, /<function_results>[\s\S]*<name>Bash<\/name>[\s\S]*<output>a\.txt<\/output>/);
+  assert.ok(!JSON.stringify(msgs).includes('cache_control'));
+
+  const { body } = upstreamBody({ model: 'm', system: [{ type: 'text', text: 'SYS' }], tools: TOOLS, messages: [{ role: 'user', content: 'hai' }], thinking: { type: 'enabled' } });
+  assert.equal(body.tools, undefined);
+  assert.equal(body.thinking, undefined);
+  assert.match(body.system, /^SYS[\s\S]*<function>\{"description":"run","name":"Bash"/);
+  assert.ok(body.stop_sequences.includes('</function_calls>'));
+});
+
+function sseOf(text) {
+  return [
+    { type: 'message_start', message: { model: 'claude-sonnet-x', usage: { input_tokens: 12 } } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: text.slice(0, 10) } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: text.slice(10) } },
+    { type: 'message_delta', delta: { stop_reason: 'stop_sequence' }, usage: { output_tokens: 7 } },
+  ].map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join('');
+}
+
+test('proxy end-to-end: gateway palsu yang hanya bisa teks -> Claude Code menerima tool_use asli', async () => {
+  const seen = [];
+  const gw = createServer((req, res) => {
+    let b = '';
+    req.on('data', (d) => { b += d; });
+    req.on('end', () => {
+      seen.push({ key: req.headers['x-api-key'], beta: req.headers['anthropic-beta'], body: JSON.parse(b) });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(sseOf('<function_calls>\n<invoke name="Bash">\n<parameter name="command">echo hai</parameter>\n</invoke>\n'));
+    });
+  });
+  await new Promise((r) => gw.listen(0, '127.0.0.1', r));
+  const proxy = startToolProxy({ baseUrl: `http://127.0.0.1:${gw.address().port}`, apiKey: 'cr-live-RAHASIA' });
+  const url = await proxy.ready;
+
+  const denied = await fetch(`${url}/v1/messages`, { method: 'POST', headers: { 'x-api-key': 'salah' }, body: '{}' });
+  assert.equal(denied.status, 401);
+
+  const res = await fetch(`${url}/v1/messages`, {
+    method: 'POST',
+    headers: { 'x-api-key': proxy.token, 'anthropic-beta': 'fine-grained-tool-streaming', 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'claude-sonnet-x', max_tokens: 100, stream: true, tools: TOOLS, messages: [{ role: 'user', content: 'jalankan' }] }),
+  });
+  const events = (await res.text()).split('\n').filter((l) => l.startsWith('data:')).map((l) => JSON.parse(l.slice(5)));
+  const start = events.find((e) => e.type === 'content_block_start' && e.content_block.type === 'tool_use');
+  assert.equal(start.content_block.name, 'Bash');
+  const delta = events.find((e) => e.delta?.type === 'input_json_delta');
+  assert.deepEqual(JSON.parse(delta.delta.partial_json), { command: 'echo hai' });
+  assert.equal(events.find((e) => e.type === 'message_delta').delta.stop_reason, 'tool_use');
+  assert.equal(seen[0].key, 'cr-live-RAHASIA', 'kunci asli dipasang oleh proxy');
+  assert.equal(seen[0].beta, undefined, 'header beta tidak diteruskan');
+  assert.equal(seen[0].body.tools, undefined);
+
+  // non-stream juga didukung
+  const j = await (await fetch(`${url}/v1/messages`, {
+    method: 'POST', headers: { 'x-api-key': proxy.token },
+    body: JSON.stringify({ model: 'm', max_tokens: 10, tools: TOOLS, messages: [{ role: 'user', content: 'x' }] }),
+  })).json();
+  assert.equal(j.stop_reason, 'tool_use');
+  assert.equal(j.content[0].input.command, 'echo hai');
+
+  await proxy.close();
+  gw.close();
+});

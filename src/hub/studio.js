@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { extname, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
+import { startToolProxy } from './toolProxy.js';
 import { CLAUDE_BIN, ensureWorkspaceTrusted, killTree, listClaudeInstances, resolveInstanceDir } from './claudeAgent.js';
 
 // Tampilan untuk skill yang dikenal. Skill lain di .claude/skills tetap muncul dengan tampilan umum.
@@ -260,6 +261,11 @@ export function createStudio(opts) {
   const gateway = opts.gateway?.baseUrl && opts.gateway?.apiKey ? opts.gateway : null;
   const GATEWAY_ID = 'gateway';
   const gatewayDir = join(dataDir, 'claude-config'); // config Claude Code untuk proyek baru tanpa akun langganan
+  // gateway tanpa tool use native: Claude Code -> proxy penerjemah lokal -> gateway
+  const proxy = gateway && gateway.tools !== 'native'
+    ? startToolProxy({ baseUrl: gateway.baseUrl, apiKey: gateway.apiKey, log: (t) => console.log(`[studio-proxy] ${t}`), fetchImpl: opts.fetch })
+    : null;
+  proxy?.ready.catch((err) => console.error('[studio-proxy] gagal start:', err.message));
 
   backupSessions(dataDir, opts.backupDir || join(dataDir, '..', 'studio-backups'), opts.backupKeep ?? 14);
 
@@ -307,7 +313,7 @@ export function createStudio(opts) {
     if (!gateway) return { mode: 'subscription' };
     let host = gateway.baseUrl;
     try { host = new URL(gateway.baseUrl).host; } catch { /* biarkan apa adanya */ }
-    return { mode: 'gateway', host, model: opts.model || null };
+    return { mode: 'gateway', host, model: opts.model || null, tools: proxy ? 'xml' : 'native' };
   }
 
   /** Folder config Claude Code untuk sesi ini. Sesi lama tetap memakai folder akunnya agar --resume menemukan transkripnya. */
@@ -322,7 +328,10 @@ export function createStudio(opts) {
   }
 
   function envFor() {
-    return gateway ? gatewayEnv(process.env, gateway, opts.model) : { ...process.env };
+    if (!gateway) return { ...process.env };
+    // mode xml: Claude Code hanya kenal proxy lokal + token lokal; kunci gateway asli tidak masuk ke proses Claude
+    if (proxy) return gatewayEnv(process.env, { ...gateway, baseUrl: proxy.url(), apiKey: proxy.token }, opts.model);
+    return gatewayEnv(process.env, gateway, opts.model);
   }
 
   function summary(s) {
@@ -420,6 +429,7 @@ export function createStudio(opts) {
     if (!configDir) throw new StudioError(409, `Instance Claude '${s.instanceId}' tidak ditemukan di server`);
     if (!existsSync(join(root, '.claude', 'skills', s.skill))) throw new StudioError(409, `Skill '${s.skill}' tidak ada di ${root}`);
     if (!opts.spawn) ensureWorkspaceTrusted(configDir, root);
+    if (proxy && !proxy.url()) throw new StudioError(503, 'Proxy gateway belum siap, coba lagi sebentar');
 
     const args = [
       '-p',
@@ -743,6 +753,9 @@ export function createStudio(opts) {
         ctl.stopped = true;
         killTree(ctl.child.pid);
       }
+      proxy?.close();
     },
+    /** Selesai saat proxy gateway (mode xml) siap; langsung selesai bila tidak ada proxy. */
+    ready: () => proxy?.ready ?? Promise.resolve(null),
   };
 }
