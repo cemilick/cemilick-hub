@@ -221,3 +221,22 @@ test('proxy: berhenti di tengah tugas tanpa tool -> diminta lanjut (maks 2x), la
   await proxy.close();
   gw.close();
 });
+
+test('parseToolText: <function_calls> tanpa <invoke name> -> tool ditebak dari parameter; format rusak -> retry "broken"', async () => {
+  const { needsToolRetry } = await import('../src/hub/toolProxy.js');
+  const BASH = [
+    { name: 'Bash', input_schema: { type: 'object', required: ['command'], properties: { command: { type: 'string' }, description: { type: 'string' }, timeout: { type: 'number' } } } },
+    { name: 'Write', input_schema: { type: 'object', required: ['file_path', 'content'], properties: { file_path: { type: 'string' }, content: { type: 'string' } } } },
+    { name: 'Read', input_schema: { type: 'object', required: ['file_path'], properties: { file_path: { type: 'string' }, limit: { type: 'number' } } } },
+  ];
+  // persis dari Studio: invoke pembuka hilang, penutup parameter bercampur DSML
+  const r = parseToolText('<function_calls>\n<parameter name="command">wc -l a.js; grep -n "^export" a.js | head -60</parameter>\n<parameter name="description">List horror.js exports</｜DSML｜ parameter>\n</invoke>\n</function_calls>', BASH);
+  assert.equal(r.stopReason, 'tool_use');
+  const tu = r.content.find((c) => c.type === 'tool_use');
+  assert.equal(tu.name, 'Bash');
+  assert.equal(tu.input.command, 'wc -l a.js; grep -n "^export" a.js | head -60');
+  assert.equal(tu.input.description, 'List horror.js exports');
+  assert.equal(parseToolText('<function_calls>\n<parameter name="file_path">a.txt</parameter>\n<parameter name="content">x</parameter>\n</function_calls>', BASH).content.at(-1).name, 'Write');
+  assert.equal(needsToolRetry('<function_calls>\n<parameter name="zzz">?</parameter>\n</function_calls>', BASH), 'broken');
+  assert.equal(needsToolRetry('<function_calls>\n<parameter name="command">ls</parameter>\n</function_calls>', BASH), null);
+});

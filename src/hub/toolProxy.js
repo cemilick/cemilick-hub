@@ -145,9 +145,35 @@ export function parseToolText(text, tools = []) {
     for (const p of m[2].matchAll(PARAM_RE)) input[p[1]] = coerce(p[2], props[p[1]]);
     content.push({ type: 'tool_use', id: `toolu_${randomBytes(12).toString('hex')}`, name: m[1], input });
   }
+  // <function_calls> berisi <parameter> tanpa <invoke name="..."> (model lupa tag pembuka):
+  // tebak tool dari nama parameternya, mis. command -> Bash, file_path+content -> Write
+  if (!content.some((c) => c.type === 'tool_use')) {
+    const params = [...body.matchAll(PARAM_RE)];
+    const name = params.length ? guessTool(params.map((p) => p[1]), tools) : null;
+    if (name) {
+      const props = schemas.get(name) || {};
+      const input = {};
+      for (const p of params) input[p[1]] = coerce(p[2], props[p[1]]);
+      content.push({ type: 'tool_use', id: `toolu_${randomBytes(12).toString('hex')}`, name, input });
+    }
+  }
   const hasTool = content.some((c) => c.type === 'tool_use');
   if (!hasTool && !content.length) content.push({ type: 'text', text });
   return { content, stopReason: hasTool ? 'tool_use' : 'end_turn' };
+}
+
+/** Tool yang schema-nya memuat semua nama parameter; null bila tidak ada / ambigu. */
+export function guessTool(names, tools) {
+  const want = [...new Set(names)];
+  const fit = tools.filter((t) => {
+    const props = t.input_schema?.properties || {};
+    const req = t.input_schema?.required || [];
+    return want.every((n) => n in props) && req.every((r) => want.includes(r));
+  });
+  if (fit.length === 1) return fit[0].name;
+  // ambigu: pilih yang parameternya paling pas (sedikit properti tambahan); Bash untuk "command"
+  if (fit.some((t) => t.name === 'Bash') && want.includes('command')) return 'Bash';
+  return null;
 }
 
 const SHELL_FENCE_RE = /```(?:bash|sh|shell|zsh|console|powershell|ps1|cmd)?\s*\n[\s\S]*?```/i;
@@ -177,7 +203,9 @@ const DONE_RE = /\b(?:selesai semua|sudah selesai|siap (?:di)?publish|siap diren
  * null = jawaban biasa.
  */
 export function needsToolRetry(text, tools, { midTask = false } = {}) {
-  if (!tools.length || CALLS_OPEN_RE.test(text)) return null;
+  if (!tools.length) return null;
+  // format tool call rusak (tak bisa diurai sama sekali): minta tulis ulang
+  if (CALLS_OPEN_RE.test(text)) return parseToolText(text, tools).stopReason === 'tool_use' ? null : 'broken';
   if (SHELL_FENCE_RE.test(text)) return 'code';
   // hanya jawaban pendek (bukan laporan panjang / pertanyaan ke user)
   const t = text.trim();
@@ -197,6 +225,7 @@ export function isMidTask(messages) {
   return last?.role === 'user' && Array.isArray(last.content) && last.content.some((c) => c?.type === 'tool_result');
 }
 export const RETRY_PROMPT = 'Perintah di atas TIDAK dijalankan karena ditulis sebagai blok kode markdown. Jangan menulis hasilnya sendiri. Tulis ulang sekarang HANYA sebagai blok <function_calls> dengan <invoke name="Bash"> (atau tool lain yang sesuai), lalu berhenti.';
+export const BROKEN_PROMPT = 'Tool call di atas TIDAK dijalankan karena formatnya rusak: setiap pemanggilan wajib berbentuk <invoke name="NamaTool"> ... </invoke> di dalam <function_calls>, dengan <parameter name="..."> di dalamnya. Tulis ulang sekarang dengan format yang benar, lalu berhenti.';
 export const STALLED_PROMPT = 'Kamu berhenti di tengah tugas tanpa memanggil tool, jadi tidak ada yang berjalan. Bila masih ada langkah, LANJUTKAN sekarang dengan blok <function_calls> (tanpa mengulang pengumuman). Bila tugas memang sudah selesai atau kamu perlu jawaban user, tulis laporan/pertanyaan akhirnya dengan jelas.';
 export const INTENT_PROMPT = 'Kamu menulis akan melakukan sesuatu, tetapi TIDAK memanggil tool apa pun, jadi tidak ada yang dijalankan. Lakukan sekarang: tulis blok <function_calls> untuk langkah tersebut (mis. Read/Glob/Bash/Skill), lalu berhenti dan tunggu <function_results>. Jangan mengulang pengumuman.';
 
@@ -373,8 +402,9 @@ export function startToolProxy({ baseUrl, apiKey, log = () => { }, fetchImpl = f
             code: 'model menulis perintah sebagai blok kode; minta ulang dalam format <function_calls>',
             intent: 'model mengumumkan tindakan tanpa memanggil tool; minta ulang dalam format <function_calls>',
             stalled: 'model berhenti di tengah tugas tanpa memanggil tool; minta lanjut',
+            broken: 'format <function_calls> rusak (tanpa <invoke name>); minta tulis ulang',
           }[why] + ` (percobaan ${attempt})`);
-          const prompt = why === 'code' ? RETRY_PROMPT : why === 'intent' ? INTENT_PROMPT : STALLED_PROMPT;
+          const prompt = { code: RETRY_PROMPT, intent: INTENT_PROMPT, stalled: STALLED_PROMPT, broken: BROKEN_PROMPT }[why];
           const retry = await call({
             ...body,
             messages: [...body.messages, { role: 'assistant', content: up.text }, { role: 'user', content: `${prompt}\n\n${toolReminder(tools)}` }],
@@ -383,9 +413,9 @@ export function startToolProxy({ baseUrl, apiKey, log = () => { }, fetchImpl = f
             input_tokens: (up.usage.input_tokens || 0) + (retry.usage.input_tokens || 0),
             output_tokens: (up.usage.output_tokens || 0) + (retry.usage.output_tokens || 0),
           };
-          if (retry.nativeBlocks.length || CALLS_OPEN_RE.test(retry.text)) {
+          if (retry.nativeBlocks.length || parseToolText(retry.text, tools).stopReason === 'tool_use') {
             // pertahankan pengumuman awal sebagai teks pembuka bila jawaban ulang langsung tool call
-            if (why !== 'code' && !retry.nativeBlocks.length && !retry.text.slice(0, retry.text.search(CALLS_OPEN_RE)).trim()) {
+            if ((why === 'intent' || why === 'stalled') && !retry.nativeBlocks.length && !retry.text.slice(0, retry.text.search(CALLS_OPEN_RE)).trim()) {
               retry.text = `${up.text.trim()}\n${retry.text}`;
             }
             retry.usage = usage;
