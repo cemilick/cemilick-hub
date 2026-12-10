@@ -160,23 +160,44 @@ const INTENT_RE = new RegExp([
   // kalimat terakhir berupa perintah ke diri sendiri: "Cek dulu syaratnya.", "Cari skrip pemeriksa ..."
   String.raw`(?:^|[.!:]\s+)(?:cek|cari|baca|lihat|periksa|jalankan|buka|coba|pastikan|verifikasi|uji|tes|bandingkan|telusuri)\b[^.?!]*[.!…]?\s*$`,
   String.raw`\b(?:let me|i'll|i will|let's|first,? i|now i(?:'ll| will)|i'm going to)\b`,
+  // "Kujalankan build ...", "Kubaca dulu ..."
+  String.raw`\bku(?:jalankan|baca|cek|periksa|lihat|tulis|buat|perbaiki|ubah|cari|render|uji|coba|impor|siapkan|lanjutkan)\b`,
+  // "Sekarang cek placeholder ...", "Selanjutnya tulis shots.js ..."
+  String.raw`\b(?:sekarang|selanjutnya|berikutnya|lalu|kemudian|langsung|lanjut)\s*,?\s+(?:aku\s+|saya\s+|kita\s+)?(?:ku)?(?:cek|mengecek|cari|baca|membaca|lihat|periksa|jalankan|menjalankan|buka|tulis|menulis|buat|membuat|render|merender|uji|menguji|tes|perbaiki|ubah|impor|build|siapkan|lanjut(?:kan)?)\b`,
 ].join('|'), 'i');
 
-/** 'code' = perintah ditulis sebagai blok kode; 'intent' = mengumumkan tindakan tanpa tool call; null = jawaban biasa. */
-export function needsToolRetry(text, tools) {
+// kalimat untuk user ("Cek hasilnya ya", "silakan rekam ...") bukan niat model
+const TO_USER_RE = /\b(?:kamu|anda|silakan|silahkan|tolong|ya|balas|kirim|rekam|unggah|upload)\b|mu\b/i;
+// tanda laporan selesai / menunggu user: bukan langkah yang terputus
+const DONE_RE = /\b(?:selesai semua|sudah selesai|siap (?:di)?publish|siap dirender final|menunggu (?:audio|persetujuan|balasan|keputusan)|done|finished)\b|✅/i;
+
+/**
+ * 'code' = perintah ditulis sebagai blok kode; 'intent' = mengumumkan tindakan tanpa tool call;
+ * 'stalled' = di tengah tugas (pesan terakhir hasil tool) tetapi membalas pendek tanpa tool & tanpa menyapa user;
+ * null = jawaban biasa.
+ */
+export function needsToolRetry(text, tools, { midTask = false } = {}) {
   if (!tools.length || CALLS_OPEN_RE.test(text)) return null;
   if (SHELL_FENCE_RE.test(text)) return 'code';
-  // hanya jawaban pendek yang berakhir dengan niat (bukan laporan panjang / pertanyaan ke user)
+  // hanya jawaban pendek (bukan laporan panjang / pertanyaan ke user)
   const t = text.trim();
   if (!t || t.length > 600 || /\?\s*$/.test(t)) return null;
   const lastPara = t.split(/\n\s*\n/).at(-1);
   const lastSentence = lastPara.split(/(?<=[.!…])\s+/).at(-1);
-  // kalimat untuk user ("Cek hasilnya ya", "silakan rekam ...") bukan niat model
-  if (/\b(?:kamu|anda|silakan|silahkan|tolong|ya|balas|kirim|rekam|unggah|upload)\b|mu\b/i.test(lastSentence)) return null;
+  if (TO_USER_RE.test(lastSentence)) return null;
   if (INTENT_RE.test(lastPara)) return 'intent';
+  // sedang di tengah rangkaian tool: balasan pendek tanpa tool hampir selalu langkah yang terputus
+  if (midTask && t.length <= 400 && !DONE_RE.test(t)) return 'stalled';
   return null;
 }
+
+/** Pesan terakhir dari Claude Code berisi tool_result = model sedang di tengah tugas. */
+export function isMidTask(messages) {
+  const last = messages?.at(-1);
+  return last?.role === 'user' && Array.isArray(last.content) && last.content.some((c) => c?.type === 'tool_result');
+}
 export const RETRY_PROMPT = 'Perintah di atas TIDAK dijalankan karena ditulis sebagai blok kode markdown. Jangan menulis hasilnya sendiri. Tulis ulang sekarang HANYA sebagai blok <function_calls> dengan <invoke name="Bash"> (atau tool lain yang sesuai), lalu berhenti.';
+export const STALLED_PROMPT = 'Kamu berhenti di tengah tugas tanpa memanggil tool, jadi tidak ada yang berjalan. Bila masih ada langkah, LANJUTKAN sekarang dengan blok <function_calls> (tanpa mengulang pengumuman). Bila tugas memang sudah selesai atau kamu perlu jawaban user, tulis laporan/pertanyaan akhirnya dengan jelas.';
 export const INTENT_PROMPT = 'Kamu menulis akan melakukan sesuatu, tetapi TIDAK memanggil tool apa pun, jadi tidak ada yang dijalankan. Lakukan sekarang: tulis blok <function_calls> untuk langkah tersebut (mis. Read/Glob/Bash/Skill), lalu berhenti dan tunggu <function_results>. Jangan mengulang pengumuman.';
 
 /** Bangun body request ke gateway dari request Claude Code. */
@@ -344,26 +365,40 @@ export function startToolProxy({ baseUrl, apiKey, log = () => { }, fetchImpl = f
       let up;
       try {
         up = await call(body);
-        const why = up.nativeBlocks.length ? null : needsToolRetry(up.text, tools);
-        if (why) {
-          log(why === 'code'
-            ? 'model menulis perintah sebagai blok kode; minta ulang dalam format <function_calls>'
-            : 'model mengumumkan tindakan tanpa memanggil tool; minta ulang dalam format <function_calls>');
+        const midTask = isMidTask(reqBody.messages);
+        let why = up.nativeBlocks.length ? null : needsToolRetry(up.text, tools, { midTask });
+        // sampai 2 kali: model lambat "menyerah" di tengah rangkaian langkah
+        for (let attempt = 1; why && attempt <= 2; attempt++) {
+          log({
+            code: 'model menulis perintah sebagai blok kode; minta ulang dalam format <function_calls>',
+            intent: 'model mengumumkan tindakan tanpa memanggil tool; minta ulang dalam format <function_calls>',
+            stalled: 'model berhenti di tengah tugas tanpa memanggil tool; minta lanjut',
+          }[why] + ` (percobaan ${attempt})`);
+          const prompt = why === 'code' ? RETRY_PROMPT : why === 'intent' ? INTENT_PROMPT : STALLED_PROMPT;
           const retry = await call({
             ...body,
-            messages: [...body.messages, { role: 'assistant', content: up.text }, { role: 'user', content: `${why === 'code' ? RETRY_PROMPT : INTENT_PROMPT}\n\n${toolReminder(tools)}` }],
+            messages: [...body.messages, { role: 'assistant', content: up.text }, { role: 'user', content: `${prompt}\n\n${toolReminder(tools)}` }],
           });
+          const usage = {
+            input_tokens: (up.usage.input_tokens || 0) + (retry.usage.input_tokens || 0),
+            output_tokens: (up.usage.output_tokens || 0) + (retry.usage.output_tokens || 0),
+          };
           if (retry.nativeBlocks.length || CALLS_OPEN_RE.test(retry.text)) {
             // pertahankan pengumuman awal sebagai teks pembuka bila jawaban ulang langsung tool call
-            if (why === 'intent' && !retry.nativeBlocks.length && !retry.text.slice(0, retry.text.search(CALLS_OPEN_RE)).trim()) {
+            if (why !== 'code' && !retry.nativeBlocks.length && !retry.text.slice(0, retry.text.search(CALLS_OPEN_RE)).trim()) {
               retry.text = `${up.text.trim()}\n${retry.text}`;
             }
-            retry.usage = {
-              input_tokens: (up.usage.input_tokens || 0) + (retry.usage.input_tokens || 0),
-              output_tokens: (up.usage.output_tokens || 0) + (retry.usage.output_tokens || 0),
-            };
+            retry.usage = usage;
             up = retry;
-          } else log('ulangan juga tanpa <function_calls>; jawaban teks diteruskan');
+            break;
+          }
+          if (why === 'stalled' && retry.text.trim()) {
+            // pakai jawaban terbaru; bila itu laporan akhir/pertanyaan ke user, why menjadi null dan berhenti
+            retry.usage = usage;
+            up = retry;
+          }
+          why = needsToolRetry(up.text, tools, { midTask });
+          if (why && attempt === 2) log('ulangan juga tanpa <function_calls>; jawaban teks diteruskan');
         }
       } catch (err) {
         clearInterval(ping);

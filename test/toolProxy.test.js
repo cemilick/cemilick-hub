@@ -174,3 +174,50 @@ test('needsToolRetry: kenali pengumuman tindakan tanpa tool call, jangan ganggu 
   ]) assert.equal(needsToolRetry(t, TOOLS), null, t);
   assert.equal(needsToolRetry('Saya cek dulu.', []), null, 'tanpa tools tidak diulang');
 });
+
+test('needsToolRetry: "Sekarang cek ...", "Kujalankan ...", dan balasan pendek di tengah rangkaian tool', async () => {
+  const { needsToolRetry, isMidTask } = await import('../src/hub/toolProxy.js');
+  assert.equal(needsToolRetry('Sekarang cek placeholder shots.js dan satu info tabel waktu sebelum menulis adegan', TOOLS), 'intent');
+  assert.equal(needsToolRetry('Kujalankan build (timeline, skor horor).', TOOLS), 'intent');
+  assert.equal(needsToolRetry('Build selesai: mix audio 134,4 detik.', TOOLS, { midTask: true }), 'stalled');
+  assert.equal(needsToolRetry('Build selesai: mix audio 134,4 detik.', TOOLS), null, 'bukan di tengah tugas -> jawaban biasa');
+  assert.equal(needsToolRetry('✅ Preview selesai: contents/x/video/x-preview.mp4', TOOLS, { midTask: true }), null);
+  assert.equal(needsToolRetry('Preview siap. Silakan cek ya.', TOOLS, { midTask: true }), null);
+  assert.equal(needsToolRetry('Mau lanjut render final?', TOOLS, { midTask: true }), null);
+  assert.ok(isMidTask([{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x', content: 'ok' }] }]));
+  assert.ok(!isMidTask([{ role: 'user', content: 'halo' }]));
+});
+
+test('proxy: berhenti di tengah tugas tanpa tool -> diminta lanjut (maks 2x), lalu tool_use diteruskan', async () => {
+  const seen = [];
+  const gw = createServer((req, res) => {
+    let b = '';
+    req.on('data', (d) => { b += d; });
+    req.on('end', () => {
+      seen.push(JSON.parse(b));
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      // 2 kali berhenti, baru memanggil tool pada percobaan ke-2
+      res.end(sseOf(seen.length < 3
+        ? 'Build selesai: mix audio 134,4 detik.'
+        : '<function_calls>\n<invoke name="Bash">\n<parameter name="command">cat shots.js</parameter>\n</invoke>\n'));
+    });
+  });
+  await new Promise((r) => gw.listen(0, '127.0.0.1', r));
+  const proxy = startToolProxy({ baseUrl: `http://127.0.0.1:${gw.address().port}`, apiKey: 'k' });
+  const url = await proxy.ready;
+  const messages = [
+    { role: 'user', content: 'lanjutkan' },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'build' } }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'mix 134.4s' }] },
+  ];
+  const j = await (await fetch(`${url}/v1/messages`, {
+    method: 'POST', headers: { 'x-api-key': proxy.token },
+    body: JSON.stringify({ model: 'm', max_tokens: 10, tools: TOOLS, messages }),
+  })).json();
+  assert.equal(seen.length, 3);
+  assert.match(JSON.stringify(seen[1].messages.at(-1)), /berhenti di tengah tugas/);
+  assert.equal(j.stop_reason, 'tool_use');
+  assert.equal(j.content.find((c) => c.type === 'tool_use').input.command, 'cat shots.js');
+  await proxy.close();
+  gw.close();
+});
