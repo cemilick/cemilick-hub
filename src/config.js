@@ -83,6 +83,11 @@ export const config = {
       baseUrl: process.env.STUDIO_BASE_URL?.trim().replace(/\/+$/, '') || '',
       apiKey: process.env.STUDIO_API_KEY?.trim() || '',
       smallModel: process.env.STUDIO_SMALL_MODEL?.trim() || '',
+      // ID model gateway untuk alias "sonnet"/"opus" (dipakai agent skill: model: sonnet). Kosong = STUDIO_MODEL.
+      sonnetModel: process.env.STUDIO_SONNET_MODEL?.trim() || '',
+      opusModel: process.env.STUDIO_OPUS_MODEL?.trim() || '',
+      // Header beta eksperimental Claude Code sering ditolak/dibuang gateway pihak ketiga -> tool hilang. Default: dimatikan.
+      betas: /^(1|true|yes|on)$/i.test(process.env.STUDIO_GATEWAY_BETAS?.trim() || ''),
     },
   },
   schedule: {

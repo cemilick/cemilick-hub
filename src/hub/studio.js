@@ -70,6 +70,30 @@ const SYSTEM_PROMPT = `Kamu dijalankan oleh "Studio" di Render Hub (web), di ser
 - Jangan memakai run_in_background (proses berhenti saat balasanmu selesai). Perintah sampai ±25 menit jalankan biasa dengan timeout Bash yang cukup (maks. 1800000 ms). Render yang lebih lama: jalankan \`nohup <perintah> > contents/<slug>/video/render.log 2>&1 &\`, laporkan bahwa render berjalan, lalu berhenti; user akan menanyakan statusnya (cek log dan file hasil).
 - Balas ringkas dalam bahasa Indonesia.`;
 
+/** Environment Claude Code untuk gateway pihak ketiga (dipakai Studio dan `npm run studio:check`). */
+export function gatewayEnv(base, gateway, model = '') {
+  const env = { ...base };
+  // token OAuth/kunci/model lain di environment bot bisa mengalahkan pengaturan gateway
+  for (const k of ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL',
+    'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_SMALL_FAST_MODEL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX',
+    'CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS']) delete env[k];
+  env.ANTHROPIC_BASE_URL = gateway.baseUrl;
+  env.ANTHROPIC_API_KEY = gateway.apiKey;
+  // alias model (sonnet/opus/haiku) dipakai agent skill -> arahkan ke ID yang dikenal gateway
+  const map = {
+    ANTHROPIC_MODEL: model,
+    ANTHROPIC_DEFAULT_SONNET_MODEL: gateway.sonnetModel || model,
+    ANTHROPIC_DEFAULT_OPUS_MODEL: gateway.opusModel || model,
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: gateway.smallModel || '',
+    ANTHROPIC_SMALL_FAST_MODEL: gateway.smallModel || '',
+  };
+  for (const [k, v] of Object.entries(map)) if (v) env[k] = v;
+  env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
+  // header anthropic-beta eksperimental sering membuat gateway menolak request atau membuang daftar tool
+  if (!gateway.betas) env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS = '1';
+  return env;
+}
+
 export class StudioError extends Error {
   constructor(status, message) {
     super(message);
@@ -298,19 +322,7 @@ export function createStudio(opts) {
   }
 
   function envFor() {
-    const env = { ...process.env };
-    if (gateway) {
-      // token OAuth/kunci lain di environment bot bisa mengalahkan kunci gateway
-      delete env.ANTHROPIC_AUTH_TOKEN;
-      env.ANTHROPIC_BASE_URL = gateway.baseUrl;
-      env.ANTHROPIC_API_KEY = gateway.apiKey;
-      if (gateway.smallModel) {
-        env.ANTHROPIC_DEFAULT_HAIKU_MODEL = gateway.smallModel;
-        env.ANTHROPIC_SMALL_FAST_MODEL = gateway.smallModel;
-      }
-      env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
-    }
-    return env;
+    return gateway ? gatewayEnv(process.env, gateway, opts.model) : { ...process.env };
   }
 
   function summary(s) {
@@ -418,7 +430,8 @@ export function createStudio(opts) {
       '--disallowedTools', DISALLOWED_TOOLS.join(','),
       '--append-system-prompt', SYSTEM_PROMPT,
       ...(s.started ? ['--resume', s.id] : ['--session-id', s.id]),
-      ...(opts.model ? ['--model', opts.model] : []),
+      // mode gateway: model diatur lewat ANTHROPIC_MODEL (alias tidak boleh lolos ke gateway)
+      ...(opts.model && !gateway ? ['--model', opts.model] : []),
     ];
     const child = spawn(claudeBin, args, {
       cwd: root,
@@ -445,11 +458,16 @@ export function createStudio(opts) {
     let current = null; // pesan asisten yang sedang disambung
     let resultErr = null;
     let gotText = false;
+    let toolCalls = 0;
+    let initTools = null;
+    let initModel = '';
     let stderr = '';
     let buf = '';
 
     const handle = (e) => {
       if (e.type === 'system' && e.subtype === 'init') {
+        initTools = Array.isArray(e.tools) ? e.tools : null;
+        initModel = e.model || '';
         if (!s.started) {
           s.started = true;
         }
@@ -469,6 +487,7 @@ export function createStudio(opts) {
             if (current) current.text += `\n\n${c.text}`;
             else current = pushMsg(s, { role: 'assistant', text: c.text });
           } else if (c.type === 'tool_use') {
+            toolCalls += 1;
             const m = pushMsg(s, { role: 'tool', text: `${sub ? '↳ ' : ''}${summarizeTool(c.name, c.input, root)}`, tool: c.name });
             toolMsgs.set(c.id, m);
             current = null;
@@ -543,6 +562,16 @@ export function createStudio(opts) {
         error = oneLine(stderr, 500) || `Claude berhenti dengan kode ${code}`;
       }
       if (error) pushMsg(s, { role: 'system', text: `⚠️ ${error}`, error: true });
+      // gateway yang membuang tool: Claude hanya menjawab teks tanpa menjalankan apa pun
+      if (gateway && !error && !ctl.stopped && toolCalls === 0 && !s.toolWarned) {
+        const noTools = initTools && !initTools.includes('Bash') ? ' Claude Code tidak memuat tool Bash.' : '';
+        pushMsg(s, {
+          role: 'system',
+          text: `ℹ️ Balasan ini tidak menjalankan tool apa pun (model ${initModel || '?'} via ${provider().host}).${noTools} Bila Claude seharusnya membuat file/menjalankan skrip, cek gateway dengan \`npm run studio:check\` di server.`,
+        });
+        s.toolWarned = true;
+      }
+      if (toolCalls) s.toolWarned = false;
       s.status = error ? 'error' : 'idle';
       s.error = error;
       s.runStartedAt = null;

@@ -272,7 +272,13 @@ test('gateway: env ANTHROPIC_*, kunci tidak bocor ke UI, sesi lama tetap di fold
   assert.equal(c.opts.env.ANTHROPIC_API_KEY, 'cr-live-RAHASIA');
   assert.equal(c.opts.env.ANTHROPIC_DEFAULT_HAIKU_MODEL, 'claude-haiku-x');
   assert.equal(c.opts.env.ANTHROPIC_AUTH_TOKEN, undefined);
-  assert.ok(c.args.includes('claude-sonnet-x'));
+  assert.ok(!c.args.includes('--model'), 'mode gateway: model lewat env, bukan alias --model');
+  assert.equal(c.opts.env.ANTHROPIC_MODEL, 'claude-sonnet-x');
+  assert.equal(c.opts.env.ANTHROPIC_DEFAULT_SONNET_MODEL, 'claude-sonnet-x', 'agent skill "model: sonnet" diarahkan ke ID gateway');
+  assert.equal(c.opts.env.ANTHROPIC_DEFAULT_OPUS_MODEL, 'claude-sonnet-x');
+  assert.equal(c.opts.env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS, '1', 'header beta dimatikan agar tool tidak dibuang gateway');
+  // balasan tanpa tool apa pun di mode gateway -> catatan diagnosa sekali
+  assert.match(studio.get(old.id).messages.at(-1).text, /tidak menjalankan tool apa pun.*studio:check/);
 
   const ui = JSON.stringify([studio.get(old.id), studio.list(), studio.provider(), studio.instances()]);
   assert.ok(!ui.includes('RAHASIA'), 'API key tidak boleh terkirim ke browser');
