@@ -161,7 +161,7 @@ test('parseToolText: format tool call DeepSeek (｜DSML｜) juga dikenali', () =
 
 test('needsToolRetry: kenali pengumuman tindakan tanpa tool call, jangan ganggu jawaban biasa', async () => {
   const { needsToolRetry } = await import('../src/hub/toolProxy.js');
-  for (const t of ['Saya baca skill dan cek kondisi file dulu.', 'Oke, saya jalankan build sekarang.', "Let me read the skill first.", 'Pertama, saya akan memeriksa topik.']) {
+  for (const t of ['Saya baca skill dan cek kondisi file dulu.', 'Oke, saya jalankan build sekarang.', "Let me read the skill first.", 'Pertama, saya akan memeriksa topik.', 'Struktur proyek sebenarnya ada. Saya cari sumbernya.', 'Semua prasyarat ada. Cek dulu syaratnya.', 'Cari skrip pemeriksa yang memunculkan pesan itu.']) {
     assert.equal(needsToolRetry(t, TOOLS), 'intent', t);
   }
   assert.equal(needsToolRetry('Saya jalankan:\n```bash\nls\n```', TOOLS), 'code');
@@ -169,6 +169,8 @@ test('needsToolRetry: kenali pengumuman tindakan tanpa tool call, jangan ganggu 
     'Naskah sudah siap. Silakan rekam narasi.wav lalu unggah.',
     'Pilih opsi hook:\n1. A\n2. B\nMau yang mana?',
     'Preview siap: `contents/x/video/x-preview.mp4`',
+    'Preview siap. Cek hasilnya ya, kalau oke balas render final.',
+    'Naskah selesai. Silakan cek naskahmu.',
   ]) assert.equal(needsToolRetry(t, TOOLS), null, t);
   assert.equal(needsToolRetry('Saya cek dulu.', []), null, 'tanpa tools tidak diulang');
 });

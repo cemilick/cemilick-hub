@@ -27,16 +27,24 @@ function python(root) {
   return process.platform === 'win32' ? 'python' : 'python3';
 }
 
-/** Folder proyek zach-d-films (berisi render.mjs + audio/vo.wav) di dalam contents/<slug>/. */
+/**
+ * Proyek zach-d-films di contents/<slug>/: folder berisi render.mjs (contents/<slug>/ itu sendiri atau subfolder,
+ * mis. 3d/) dan voice-over vo.wav (di audio/ proyek atau audio/ milik slug). Return { proj, voice, missing }.
+ */
 export function zachProject(root, slug) {
   const base = join(root, 'contents', slug);
-  const ok = (d) => existsSync(join(d, 'render.mjs')) && existsSync(join(d, 'audio', 'vo.wav'));
-  if (ok(base)) return base;
-  if (!existsSync(base)) return null;
-  for (const e of readdirSync(base, { withFileTypes: true })) {
-    if (e.isDirectory() && ok(join(base, e.name))) return join(base, e.name);
-  }
-  return null;
+  if (!existsSync(base)) return { proj: null, voice: null, missing: [`contents/${slug}/`] };
+  const dirs = [base, ...readdirSync(base, { withFileTypes: true })
+    .filter((e) => e.isDirectory() && !['node_modules', 'video', 'audio', 'naskah', 'review'].includes(e.name))
+    .map((e) => join(base, e.name))];
+  const proj = dirs.find((d) => existsSync(join(d, 'render.mjs'))) || null;
+  const voices = [
+    ...(proj ? [join(proj, 'audio', 'vo.wav'), join(proj, 'vo.wav')] : []),
+    join(base, 'audio', 'vo.wav'), join(base, 'vo.wav'), join(base, 'audio', 'narasi.wav'),
+  ];
+  const voice = voices.find((f) => existsSync(f)) || null;
+  const missing = [...(proj ? [] : ['render.mjs']), ...(voice ? [] : ['audio/vo.wav'])];
+  return { proj, voice, missing };
 }
 
 /**
@@ -47,15 +55,15 @@ export function finalPlan(root, skill, slug) {
   if (!SLUG_RE.test(slug || '')) throw new SkillRenderError(`Slug tidak valid: ${slug}`);
   const out = join(root, 'contents', slug, 'video', `${slug}.mp4`);
   if (skill === 'zach-d-films') {
-    const proj = zachProject(root, slug);
-    if (!proj) throw new SkillRenderError(`Proyek 3D (render.mjs + audio/vo.wav) tidak ditemukan di contents/${slug}/`);
+    const { proj, voice, missing } = zachProject(root, slug);
+    if (missing.length) throw new SkillRenderError(`${missing.join(' dan ')} tidak ditemukan di contents/${slug}/ (atau subfoldernya, mis. 3d/)`);
     return {
       out,
       steps: [
         { cmd: 'node', args: ['render.mjs', 'video', 'silent.mp4', '30'], cwd: proj },
         {
           cmd: process.env.FFMPEG || 'ffmpeg',
-          args: ['-y', '-v', 'error', '-i', 'silent.mp4', '-i', 'audio/vo.wav', '-map', '0:v', '-map', '1:a',
+          args: ['-y', '-v', 'error', '-i', 'silent.mp4', '-i', voice, '-map', '0:v', '-map', '1:a',
             '-vf', 'scale=1080:1920:flags=lanczos', '-c:v', 'libx264', '-crf', '17', '-pix_fmt', 'yuv420p',
             '-af', 'apad,loudnorm=I=-14:TP=-1.5', '-c:a', 'aac', '-b:a', '192k', '-shortest', '-movflags', '+faststart', out],
           cwd: proj,

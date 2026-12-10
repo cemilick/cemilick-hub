@@ -157,6 +157,8 @@ const INTENT_RE = new RegExp([
   String.raw`\b(?:saya|aku|kita)\s+(?:akan\s+|mau\s+|perlu\s+|coba\s+)?(?:baca|membaca|cek|mengecek|periksa|memeriksa|lihat|melihat|jalankan|menjalankan|buat|membuat|tulis|menulis|mulai|memulai|muat|memuat|siapkan|menyiapkan|render|build|impor|import|perbaiki|memperbaiki|ubah|mengubah|cari|mencari|panggil|memanggil|eksekusi)\b`,
   String.raw`\b(?:mulai|pertama|berikut(?:nya)?)\s*(?:,|:)?\s*(?:saya|aku|kita)\b`,
   String.raw`\bdulu\s*[.!:…]*\s*$`,
+  // kalimat terakhir berupa perintah ke diri sendiri: "Cek dulu syaratnya.", "Cari skrip pemeriksa ..."
+  String.raw`(?:^|[.!:]\s+)(?:cek|cari|baca|lihat|periksa|jalankan|buka|coba|pastikan|verifikasi|uji|tes|bandingkan|telusuri)\b[^.?!]*[.!…]?\s*$`,
   String.raw`\b(?:let me|i'll|i will|let's|first,? i|now i(?:'ll| will)|i'm going to)\b`,
 ].join('|'), 'i');
 
@@ -166,7 +168,12 @@ export function needsToolRetry(text, tools) {
   if (SHELL_FENCE_RE.test(text)) return 'code';
   // hanya jawaban pendek yang berakhir dengan niat (bukan laporan panjang / pertanyaan ke user)
   const t = text.trim();
-  if (t && t.length <= 600 && !/\?\s*$/.test(t) && INTENT_RE.test(t.split(/\n\s*\n/).at(-1))) return 'intent';
+  if (!t || t.length > 600 || /\?\s*$/.test(t)) return null;
+  const lastPara = t.split(/\n\s*\n/).at(-1);
+  const lastSentence = lastPara.split(/(?<=[.!…])\s+/).at(-1);
+  // kalimat untuk user ("Cek hasilnya ya", "silakan rekam ...") bukan niat model
+  if (/\b(?:kamu|anda|silakan|silahkan|tolong|ya|balas|kirim|rekam|unggah|upload)\b|mu\b/i.test(lastSentence)) return null;
+  if (INTENT_RE.test(lastPara)) return 'intent';
   return null;
 }
 export const RETRY_PROMPT = 'Perintah di atas TIDAK dijalankan karena ditulis sebagai blok kode markdown. Jangan menulis hasilnya sendiri. Tulis ulang sekarang HANYA sebagai blok <function_calls> dengan <invoke name="Bash"> (atau tool lain yang sesuai), lalu berhenti.';

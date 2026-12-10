@@ -32,13 +32,22 @@ test('finalPlan: skrip skill --stage render tanpa --4k; error jelas bila proyek 
   }
   // zach-d-films: proyek render.mjs + audio/vo.wav di dalam contents/<slug>/
   assert.throws(() => finalPlan(root, 'zach-d-films', 'sumur'), /tidak ditemukan/);
-  const proj = join(root, 'contents', 'sumur', 'proj');
-  mkdirSync(join(proj, 'audio'), { recursive: true });
+  // tata letak Studio: contents/<slug>/3d/render.mjs + contents/<slug>/audio/vo.wav
+  const proj = join(root, 'contents', 'sumur', '3d');
+  mkdirSync(proj, { recursive: true });
   writeFileSync(join(proj, 'render.mjs'), '');
+  assert.throws(() => finalPlan(root, 'zach-d-films', 'sumur'), /audio\/vo\.wav tidak ditemukan/);
+  mkdirSync(join(root, 'contents', 'sumur', 'audio'), { recursive: true });
+  writeFileSync(join(root, 'contents', 'sumur', 'audio', 'vo.wav'), '');
+  assert.deepEqual(zachProject(root, 'sumur'), { proj, voice: join(root, 'contents', 'sumur', 'audio', 'vo.wav'), missing: [] });
+  // vo.wav di dalam proyek lebih diutamakan
+  mkdirSync(join(proj, 'audio'), { recursive: true });
   writeFileSync(join(proj, 'audio', 'vo.wav'), '');
-  assert.equal(zachProject(root, 'sumur'), proj);
+  assert.equal(zachProject(root, 'sumur').voice, join(proj, 'audio', 'vo.wav'));
   const z = finalPlan(root, 'zach-d-films', 'sumur');
   assert.equal(z.steps.length, 2);
+  assert.equal(z.steps[0].cwd, proj);
+  assert.ok(z.steps[1].args.includes(join(proj, 'audio', 'vo.wav')));
   assert.ok(z.steps[1].args.includes('scale=1080:1920:flags=lanczos'));
 });
 
