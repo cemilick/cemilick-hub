@@ -1992,3 +1992,25 @@ button[disabled].danger {
   opacity: .45;
   cursor: not-allowed;
 }
+
+button.primary:disabled,
+button:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+  filter: saturate(.4);
+}
+
+.caption-missing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.caption-missing p {
+  margin: 0;
+}
+
+.caption-actions {
+  gap: 8px;
+}

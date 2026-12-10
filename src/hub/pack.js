@@ -1,6 +1,7 @@
 // Membungkus proyek explain-video (contents/<slug>/3d + audio/mix.wav) menjadi zip Render Hub.
 // Dipakai oleh `npm run hub:pack` (laptop) dan tombol "Render final" di Studio (server).
 import AdmZip from 'adm-zip';
+import { findCaption } from './caption.js';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { extname, join, relative } from 'node:path';
 
@@ -33,8 +34,7 @@ export function packProject(root, slug) {
   } catch {
     warnings.push(`topics/${slug}.json tidak bisa dibaca`);
   }
-  const captionFile = [join(base, 'video', 'caption-fb.txt'), join(base, 'caption.txt')].find(existsSync);
-  const caption = captionFile ? readFileSync(captionFile, 'utf8').trim() : '';
+  const caption = findCaption(root, slug)?.text || '';
   if (!caption) warnings.push('Caption tidak ditemukan (video/caption-fb.txt atau caption.txt). Bisa diisi di Render Video nanti.');
 
   const manifest = { format: 'explain', slug, title: String(topic.title || slug), caption };

@@ -220,6 +220,22 @@ function hubApp() {
     const caption = h('textarea', { rows: 9, maxlength: 5000 });
     caption.value = j.caption;
     const saveBtn = h('button', { class: 'ghost small', onclick: () => act(j, 'caption', { caption: caption.value }, 'Caption disimpan') }, 'Simpan caption');
+    const genBtn = h('button', { class: 'small', hidden: true }, '📝 Generate caption');
+    genBtn.addEventListener('click', async () => {
+      genBtn.disabled = true;
+      genBtn.textContent = 'Membuat caption…';
+      try {
+        const r = await api(`/api/jobs/${id}/gencaption`, {});
+        caption.value = r.caption;
+        notice('📝 Caption dibuat dari skrip skill', 'ok');
+        await refresh(true);
+      } catch (e) {
+        notice(e.message, 'err');
+      } finally {
+        genBtn.disabled = false;
+        genBtn.textContent = '📝 Generate caption';
+      }
+    });
     const logPre = h('pre', { class: 'log', hidden: true });
     const logBtn = h('button', {
       class: 'ghost small',
@@ -255,6 +271,8 @@ function hubApp() {
       const editable = canEdit();
       caption.disabled = !editable;
       saveBtn.hidden = !editable;
+      genBtn.hidden = !(editable && x.canGenCaption && !caption.value.trim());
+      if (!caption.value.trim() && x.caption) caption.value = x.caption;
     };
 
     $('modalBody').replaceChildren(
@@ -265,7 +283,7 @@ function hubApp() {
           info,
           h('label', { class: 'small muted' }, 'Caption'),
           caption,
-          saveBtn,
+          h('div', { class: 'row caption-actions' }, saveBtn, genBtn),
           actions,
           logPre)),
     );
@@ -1179,13 +1197,42 @@ function hubApp() {
       return h('button', { class: 'small primary', onclick: openFinalModal }, '🎞️ Render final');
     }
 
-    function openFinalModal() {
+    async function openFinalModal() {
       if (!s) return;
+      // status terbaru (caption/preview/job bisa berubah sejak polling terakhir)
+      try {
+        const r = await api(`/api/studio/sessions/${id}`);
+        if (alive) apply(r.session);
+      } catch { /* pakai data yang ada */ }
       const f = s.final || {};
       if (s.status === 'running') return notice('Claude masih bekerja. Tunggu sampai selesai.', 'err');
       const err = h('p', { class: 'small err', hidden: true });
       const cancel = h('button', { type: 'button', class: 'ghost', onclick: closeModal }, 'Batal');
       const ok = h('button', { type: 'button', class: 'primary' }, 'Ya, render final HD');
+      const capBtn = h('button', { type: 'button', class: 'small' }, '📝 Buat caption');
+      capBtn.addEventListener('click', async () => {
+        capBtn.disabled = true;
+        capBtn.textContent = 'Membuat caption…';
+        err.hidden = true;
+        try {
+          const r = await api(`/api/studio/sessions/${id}/caption`, {});
+          if (r.mode === 'claude') {
+            closeModal();
+            apply(r.session, true);
+            notice('📝 Claude sedang membuat caption. Klik Render final lagi setelah selesai.');
+            return;
+          }
+          apply(r.session, true);
+          notice(`📝 Caption dibuat: ${r.caption.file}`, 'ok');
+          closeModal();
+          openFinalModal(); // buka ulang: caption sudah ada, tombol render aktif
+        } catch (e) {
+          err.textContent = e.message;
+          err.hidden = false;
+          capBtn.disabled = false;
+          capBtn.textContent = '📝 Coba buat caption lagi';
+        }
+      });
       ok.addEventListener('click', async () => {
         ok.disabled = true;
         cancel.disabled = true;
@@ -1216,12 +1263,21 @@ function hubApp() {
         h('p', { class: 'small' }, '🔒 Selama antre/dirender, chat dan tombol hapus proyek dikunci.'),
         h('p', { class: 'muted small' }, 'Setelah itu video bisa dipublish ke Facebook atau diantrekan. Render 4K tidak dipakai.'),
         f.preview ? null : h('p', { class: 'hint small' }, '⚠️ Belum ada video preview di proyek ini. Sebaiknya cek preview dulu.'),
+        f.caption
+          ? h('p', { class: 'muted small' }, '📝 Caption: ', h('code', {}, f.caption))
+          : h('div', { class: 'caption-missing' },
+            h('p', { class: 'small err' }, '⚠️ Caption belum ada, jadi render final belum bisa.'),
+            capBtn),
         f.jobId && ['FAILED', 'CANCELLED'].includes(f.jobStatus)
           ? h('p', { class: 'hint small' }, `Job sebelumnya (#${f.jobId}) ${f.jobStatus === 'FAILED' ? 'gagal' : 'dibatalkan'}. Ini akan membuat job baru.`)
           : null,
         err,
         h('div', { class: 'actions' }, cancel, ok)));
-      ok.focus();
+      if (!f.caption) {
+        ok.disabled = true;
+        ok.title = 'Caption belum ada';
+        cancel.focus();
+      } else ok.focus();
     }
 
     function paintFiles() {

@@ -7,6 +7,7 @@ import { copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, r
 import { extname, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { startToolProxy } from './toolProxy.js';
+import { findCaption } from './caption.js';
 import { CLAUDE_BIN, ensureWorkspaceTrusted, killTree, listClaudeInstances, resolveInstanceDir } from './claudeAgent.js';
 
 // Tampilan untuk skill yang dikenal. Skill lain di .claude/skills tetap muncul dengan tampilan umum.
@@ -66,6 +67,7 @@ const SYSTEM_PROMPT = `Kamu dijalankan oleh "Studio" di Render Hub (web), di ser
 - Bila perlu keputusan user (pilih opsi cerita/hook, setujui naskah, revisi), tulis pilihannya bernomor di balasan lalu BERHENTI. User menjawab di pesan berikutnya.
 - Saat menunggu audio: sebutkan nama file .wav yang dibutuhkan dan tunjukkan teks yang harus dibacakan. User mengunggah audio lewat tombol lampiran; path-nya (folder inbox/) disebut di pesannya.
 - Sebut setiap file hasil dengan path relatif dari root proyek di dalam backtick, misalnya \`contents/<slug>/naskah/narasi.txt\` atau \`contents/<slug>/video/<slug>-preview.mp4\`, supaya Hub bisa menampilkan dan memutarnya.
+- Caption WAJIB sudah ada sebelum render preview: \`contents/<slug>/caption.txt\` (judul/hook, isi singkat, ajakan komentar, hashtag). Skrip skill membuatnya otomatis saat build/import dan render; untuk skill yang tidak punya pembuat caption (mis. zach-d-films) tulis sendiri file itu sesudah audio masuk dan sebelum render preview, lalu sebut path-nya.
 - Render final SELALU HD (1080x1920, atau 1920x1080 untuk 16:9). Jangan pernah render 4K (jangan pakai --4k), walaupun dokumen skill menyebut 4K.
 - JANGAN menjalankan render final sendiri. Render final HD dijalankan Render Hub (skrip skill / hub:pack) saat user klik tombol "Render final". Tugasmu berhenti di preview yang sudah disetujui; bila user meminta render final lewat chat, minta dia klik tombol "Render final" di atas chat.
 - Jangan memakai run_in_background (proses berhenti saat balasanmu selesai). Perintah sampai ±25 menit jalankan biasa dengan timeout Bash yang cukup (maks. 1800000 ms). Render yang lebih lama: jalankan \`nohup <perintah> > contents/<slug>/video/render.log 2>&1 &\`, laporkan bahwa render berjalan, lalu berhenti; user akan menanyakan statusnya (cek log dan file hasil).
@@ -367,6 +369,7 @@ export function createStudio(opts) {
       slug,
       hub: HUB_SKILLS.has(s.skill), // skill yang bisa dirender oleh Render Hub
       preview: s.files.some((f) => !f.missing && /-preview\.mp4$/i.test(f.path)),
+      caption: slug ? findCaption(root, slug)?.file || null : null,
       jobId: s.finalJobId || null,
     };
   }

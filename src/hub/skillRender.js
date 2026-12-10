@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { copyFile, rm } from 'node:fs/promises';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { findCaption } from './caption.js';
 
 // Render final HD skill Studio (selain explain-video yang lewat hub:pack) TANPA Claude:
 // worker antrean menjalankan skrip render milik skill langsung di root FBPRO.
@@ -16,6 +17,7 @@ const SCRIPTS = {
   'explain-video': 'explain-video/scripts/explain.py',
 };
 export const SCRIPT_SKILLS = new Set([...Object.keys(SCRIPTS), 'zach-d-films']);
+export const CAPTION_SKILLS = new Set(Object.keys(SCRIPTS)); // punya pembuat caption 0 token
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,80}$/;
 
 export class SkillRenderError extends Error { }
@@ -148,13 +150,9 @@ function runStep(step, { signal, log, onFrac }) {
   });
 }
 
-/** Caption hasil skill (bila ada). */
+/** Caption hasil skill (bila ada), hanya bagian untuk Facebook. */
 export function skillCaption(root, slug) {
-  for (const f of ['caption-fb.txt', 'caption.txt', join('video', 'caption-fb.txt'), join('video', 'caption.txt')]) {
-    const p = join(root, 'contents', slug, f);
-    if (existsSync(p)) return readFileSync(p, 'utf8').trim().slice(0, 5000);
-  }
-  return '';
+  return findCaption(root, slug)?.text || '';
 }
 
 /**
@@ -191,4 +189,24 @@ export async function renderSkillJob(job, { root, signal, log = () => { }, onPro
   if (long > 1920) log(`peringatan: video ${info.width}x${info.height} lebih besar dari HD`);
   log(`selesai dalam ${((Date.now() - t0) / 60000).toFixed(1)} menit, ${info.width}x${info.height}, ${info.duration.toFixed(1)} dtk`);
   return { videoPath: dest, bytes: statSync(dest).size, duration: info.duration, caption: skillCaption(root, meta.slug) };
+}
+
+/** Perintah pembuat caption skill (0 token), atau null bila skill tidak punya (mis. zach-d-films -> minta Claude). */
+export function captionPlan(root, skill, slug) {
+  if (!SLUG_RE.test(slug || '')) throw new SkillRenderError(`Slug tidak valid: ${slug}`);
+  const script = SCRIPTS[skill];
+  if (!script) return null;
+  const topic = join('topics', `${slug}.json`);
+  if (!existsSync(join(root, topic))) throw new SkillRenderError(`File ${topic} tidak ditemukan`);
+  return { cmd: python(root), args: [join('.claude', 'skills', script), topic, '--stage', 'caption'], cwd: root };
+}
+
+/** Buat caption.txt lewat skrip skill. Return { file, text }. */
+export async function generateCaption(root, skill, slug, { log = () => { } } = {}) {
+  const step = captionPlan(root, skill, slug);
+  if (!step) throw new SkillRenderError(`Skill ${skill} tidak punya pembuat caption otomatis`);
+  await runStep(step, { signal: AbortSignal.timeout(120_000), log, onFrac: () => { } });
+  const cap = findCaption(root, slug);
+  if (!cap) throw new SkillRenderError('Skrip selesai tetapi caption.txt tetap kosong. Cek blok "caption" di topik.');
+  return cap;
 }

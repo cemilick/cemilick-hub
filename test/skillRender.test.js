@@ -103,3 +103,27 @@ test('renderSkillJob: exit code != 0 -> error berisi output terakhir; batal meng
   await assert.rejects(p, /Dibatalkan/);
   assert.ok(Date.now() - started < 15_000, 'proses dihentikan');
 });
+
+test('caption: ambil bagian Facebook dari caption.txt bersekat, file polos apa adanya', async () => {
+  const { captionFrom, findCaption } = await import('../src/hub/caption.js');
+  const multi = '=== Caption panjang (Facebook / Reels) ===\n\nHook\n\n✨ Poin\n\n#tag\n\n=== Caption pendek (TikTok / Shorts) ===\n\nPendek\n\n=== Komentar sematan ===\n\nTanya';
+  assert.equal(captionFrom(multi), 'Hook\n\n✨ Poin\n\n#tag');
+  assert.equal(captionFrom('Judul\n\nIsi\n#horor\n'), 'Judul\n\nIsi\n#horor');
+  const root = fbpro();
+  assert.equal(findCaption(root, 'sumur'), null);
+  writeFileSync(join(root, 'contents', 'sumur', 'caption.txt'), multi);
+  assert.deepEqual(findCaption(root, 'sumur'), { file: 'contents/sumur/caption.txt', text: 'Hook\n\n✨ Poin\n\n#tag' });
+});
+
+test('captionPlan: skrip skill --stage caption; zach-d-films -> null (diserahkan ke Claude)', async () => {
+  const { captionPlan, CAPTION_SKILLS } = await import('../src/hub/skillRender.js');
+  const root = fbpro();
+  assert.throws(() => captionPlan(root, 'horror-lantern', 'sumur'), /tidak ditemukan/);
+  writeFileSync(join(root, 'topics', 'sumur.json'), '{}');
+  for (const skill of ['horror-lantern', 'pixel-series', 'rani-reno-video', 'explain-video']) {
+    assert.deepEqual(captionPlan(root, skill, 'sumur').args.slice(-3), [join('topics', 'sumur.json'), '--stage', 'caption']);
+    assert.ok(CAPTION_SKILLS.has(skill));
+  }
+  assert.equal(captionPlan(root, 'zach-d-films', 'sumur'), null);
+  assert.ok(!CAPTION_SKILLS.has('zach-d-films'));
+});

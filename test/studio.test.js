@@ -232,7 +232,7 @@ test('render final: slug, flag hub/preview, markFinal tersimpan', async () => {
   }));
   const ex = studio.create({ skill: 'explain-video', idea: 'Microwave' });
   await until(() => !studio.isRunning(ex.id));
-  assert.deepEqual(studio.get(ex.id).final, { slug: 'demo', hub: true, preview: true, jobId: null });
+  assert.deepEqual(studio.get(ex.id).final, { slug: 'demo', hub: true, preview: true, caption: null, jobId: null });
 
   const s = studio.markFinal(ex.id, { jobId: 7, text: 'masuk antrean job #7' });
   assert.equal(s.final.jobId, 7);

@@ -12,7 +12,8 @@ import { BundleError, extractBundle } from './bundle.js';
 import { PackError, packProject } from './pack.js';
 import { driveConfigured } from './gdrive.js';
 import { StudioError } from './studio.js';
-import { SKILL_FORMAT, SkillRenderError, finalPlan } from './skillRender.js';
+import { CAPTION_SKILLS, SKILL_FORMAT, SkillRenderError, captionPlan, finalPlan, generateCaption } from './skillRender.js';
+import { findCaption } from './caption.js';
 import { getInsights } from './insights.js';
 import { makeThumb, thumbPath } from './renderer.js';
 
@@ -101,6 +102,8 @@ export function startHubServer(deps) {
       title: j.title,
       format: j.format,
       studioId: studio?.findByJob(j.id) ?? null,
+      // tombol "Generate caption" hanya bila caption kosong dan skill-nya punya pembuat caption
+      canGenCaption: !j.caption?.trim() && !j.queue_id && !j.posted_at ? CAPTION_SKILLS.has(skillOfJob(j)) : false,
       caption: j.caption,
       status: j.status,
       progress: j.progress,
@@ -194,6 +197,11 @@ export function startHubServer(deps) {
       }
     }
     const title = topicTitle(info.slug) || studio.get(id).title;
+    // caption wajib ada sebelum render final (skrip skill membuatnya sesudah audio masuk / saat preview)
+    const caption = findCaption(studio.root, info.slug);
+    if (!caption) {
+      throw new HttpError(400, `Caption belum ada (contents/${info.slug}/caption.txt). Minta Claude di chat: "buat caption", lalu klik Render final lagi.`);
+    }
     if (!info.hub) {
       const skill = studio.get(id).skill;
       try {
@@ -205,7 +213,7 @@ export function startHubServer(deps) {
       const dir = join(jobsRoot, `${Date.now()}-${randomBytes(8).toString('hex')}`);
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, 'skill.json'), JSON.stringify({ skill, slug: info.slug, sessionId: id }));
-      const job = hubStore.createJob({ slug: info.slug, title, format: SKILL_FORMAT, caption: '', dir });
+      const job = hubStore.createJob({ slug: info.slug, title, format: SKILL_FORMAT, caption: caption.text, dir });
       worker.kick();
       const session = studio.markFinal(id, {
         jobId: job.id,
@@ -235,6 +243,48 @@ export function startHubServer(deps) {
     } finally {
       await rm(zipTmp, { force: true }).catch(() => { });
     }
+  }
+
+  /** Skill asal sebuah job (untuk membuat caption), atau null. */
+  function skillOfJob(j) {
+    if (j.format === SKILL_FORMAT) {
+      try { return JSON.parse(readFileSync(join(j.dir, 'skill.json'), 'utf8')).skill || null; } catch { /* folder job hilang */ }
+    }
+    const sid = studio?.findByJob(j.id);
+    if (sid) {
+      try { return studio.get(sid).skill; } catch { /* proyek dihapus */ }
+    }
+    return j.format === 'explain' ? 'explain-video' : null;
+  }
+  const skillsRoot = () => studio?.root || config.studio.dir;
+
+  const CAPTION_PROMPT = (slug) => `Buat caption untuk proyek ini sekarang dan simpan di \`contents/${slug}/caption.txt\` (judul/hook, isi singkat 2-4 kalimat, ajakan komentar, 4-8 hashtag). Jangan merender apa pun. Sebut path file-nya setelah selesai.`;
+
+  async function studioCaption(id) {
+    if (studio.isRunning(id)) throw new HttpError(409, 'Claude masih bekerja. Tunggu sampai selesai.');
+    const { slug } = studio.finalInfo(id);
+    if (!slug) throw new HttpError(400, 'Slug proyek belum diketahui (belum ada file di contents/<slug>/).');
+    const skill = studio.get(id).skill;
+    let plan;
+    try {
+      plan = captionPlan(skillsRoot(), skill, slug);
+    } catch (err) {
+      if (err instanceof SkillRenderError) throw new HttpError(400, `Caption belum bisa dibuat: ${err.message}`);
+      throw err;
+    }
+    if (!plan) {
+      // skill tanpa pembuat caption (mis. zach-d-films): Claude yang menulis
+      assertUnlocked(id, 'Chat');
+      return { mode: 'claude', session: withJob(studio.send(id, { text: CAPTION_PROMPT(slug) })) };
+    }
+    let cap;
+    try {
+      cap = await generateCaption(skillsRoot(), skill, slug);
+    } catch (err) {
+      throw new HttpError(400, `Gagal membuat caption: ${err.message}`);
+    }
+    studio.note(id, `📝 Caption dibuat otomatis (skrip skill, 0 token): \`${cap.file}\``);
+    return { mode: 'script', caption: cap, session: withJob(studio.get(id)) };
   }
 
   /** Job render final yang masih antre/dirender untuk sesi ini (chat & hapus proyek dikunci). */
@@ -339,7 +389,7 @@ export function startHubServer(deps) {
       return serveFile(req, res, file, type, 'private, no-cache', extra);
     }
 
-    const m = /^\/api\/studio\/sessions\/([0-9a-f-]{36})(?:\/(message|stop|delete|upload|final))?$/.exec(path);
+    const m = /^\/api\/studio\/sessions\/([0-9a-f-]{36})(?:\/(message|stop|delete|upload|final|caption))?$/.exec(path);
     if (!m) throw new HttpError(404, 'Tidak ditemukan');
     const [, id, action] = m;
     if (req.method === 'GET' && !action) return json(res, 200, { session: withJob(studio.get(id)) });
@@ -352,6 +402,8 @@ export function startHubServer(deps) {
       }
       case 'final':
         return json(res, 201, await studioFinal(id));
+      case 'caption':
+        return json(res, 200, await studioCaption(id));
       case 'stop':
         studio.stop(id);
         return json(res, 200, { ok: true });
@@ -391,6 +443,18 @@ export function startHubServer(deps) {
         const caption = String(body.caption ?? '').slice(0, 5000);
         hubStore.setCaption(id, caption);
         return json(res, 200, { ok: true });
+      }
+      case 'gencaption': {
+        if (j.queue_status || j.posted_at) throw new HttpError(409, 'Caption tidak bisa diubah setelah dijadwalkan/tayang');
+        const skill = skillOfJob(j);
+        if (!skill || !CAPTION_SKILLS.has(skill)) throw new HttpError(400, 'Job ini tidak punya pembuat caption otomatis. Isi caption manual, atau minta Claude di proyeknya.');
+        try {
+          const cap = await generateCaption(skillsRoot(), skill, j.slug);
+          hubStore.setCaption(id, cap.text);
+          return json(res, 200, { ok: true, caption: cap.text });
+        } catch (err) {
+          throw new HttpError(400, `Gagal membuat caption: ${err.message}`);
+        }
       }
       case 'publish': {
         requireRendered(j);
@@ -527,7 +591,7 @@ export function startHubServer(deps) {
       return send(res, 200, text, { 'Content-Type': 'text/plain; charset=utf-8' });
     }
 
-    m = /^\/api\/jobs\/(\d+)\/(render|cancel|caption|publish|queue|unqueue|archive|delete)$/.exec(path);
+    m = /^\/api\/jobs\/(\d+)\/(render|cancel|caption|gencaption|publish|queue|unqueue|archive|delete)$/.exec(path);
     if (m && req.method === 'POST') return jobAction(req, res, Number(m[1]), m[2]);
 
     throw new HttpError(404, 'Tidak ditemukan');
