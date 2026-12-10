@@ -24,10 +24,10 @@ console.log('vulkan icd  :', sh('ls /usr/share/vulkan/icd.d/ 2>/dev/null | tr "\
 console.log('');
 
 const COMBOS = [
-  ['gl (default hub)', ['--enable-gpu', '--ignore-gpu-blocklist', '--use-angle=gl']],
+  ['gl', ['--enable-gpu', '--ignore-gpu-blocklist', '--use-angle=gl']],
   ['angle gl-egl', ['--enable-gpu', '--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=gl-egl']],
   ['egl', ['--enable-gpu', '--ignore-gpu-blocklist', '--use-gl=egl']],
-  ['angle vulkan', ['--enable-gpu', '--ignore-gpu-blocklist', '--use-angle=vulkan', '--enable-features=Vulkan']],
+  ['angle vulkan (default)', ['--enable-gpu', '--ignore-gpu-blocklist', '--use-angle=vulkan', '--enable-features=Vulkan']],
   ['ozone headless egl', ['--enable-gpu', '--ignore-gpu-blocklist', '--ozone-platform=headless', '--use-gl=angle', '--use-angle=gl-egl']],
 ];
 const CHANNELS = [undefined, 'chromium']; // undefined = headless shell (default), chromium = new headless

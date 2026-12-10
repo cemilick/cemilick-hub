@@ -72,8 +72,9 @@ function glArgs() {
   const custom = process.env.RENDER_CHROME_ARGS?.trim();
   if (custom) return custom.split(/\s+/);
   if (config.hub.gl === 'swiftshader') return ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'];
-  const angle = process.platform === 'linux' ? 'gl' : 'default';
-  return ['--enable-gpu', '--ignore-gpu-blocklist', `--use-angle=${angle}`];
+  // Linux: di server (Intel HD 5500) hanya ANGLE Vulkan yang memakai iGPU (gl/egl jatuh ke SwiftShader).
+  if (process.platform === 'linux') return ['--enable-gpu', '--ignore-gpu-blocklist', '--use-angle=vulkan', '--enable-features=Vulkan'];
+  return ['--enable-gpu', '--ignore-gpu-blocklist', '--use-angle=default'];
 }
 
 function encoderArgs() {
