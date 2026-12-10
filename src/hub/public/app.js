@@ -22,6 +22,7 @@ function hubApp() {
     dashboard: { title: 'Dashboard', build: buildDashboard },
     generate: { title: 'Generate Video', build: buildGenerate },
     scratch: { title: 'Generate from Scratch', build: buildAgent, group: 'generate' },
+    continue: { title: 'Continue Previous Project', build: buildContinue, group: 'generate' },
     final: { title: 'Render Final Video', build: buildRender, group: 'generate' },
     history: { title: 'History', build: buildHistory },
   };
@@ -113,7 +114,7 @@ function hubApp() {
     if (ACTIVE.includes(j.status)) {
       return h('div', { class: `thumb loading ${cls}` },
         h('div', { class: 'spinner' }),
-        h('span', { class: 'thumb-label' }, j.status === 'RENDERING' ? `${Math.round(j.progress * 100)}%` : 'Antre'));
+        h('span', { class: 'thumb-label' }, j.status !== 'RENDERING' ? 'Antre' : j.format === 'studio' ? 'Claude' : `${Math.round(j.progress * 100)}%`));
     }
     if (j.hasThumb) {
       return h('div', { class: `thumb ${cls}` }, h('img', { src: `/media/${j.id}.jpg?v=${encodeURIComponent(j.renderedAt || '')}`, alt: '', loading: 'lazy' }));
@@ -159,7 +160,9 @@ function hubApp() {
         text: `Video, zip proyek, dan caption "${j.title}" diunggah ke Drive. File di server baru dihapus setelah semua file di Drive cocok (MD5).`, ok: 'Arsipkan',
       }) && act(j, 'archive', {}, 'Mengarsip ke Google Drive…'), 'primary');
     }
-    if (['FAILED', 'CANCELLED'].includes(j.status) || (j.status === 'RENDERED' && !j.queueStatus && !j.postedAt)) {
+    if (j.format === 'studio' && j.studioId && ['FAILED', 'CANCELLED'].includes(j.status)) {
+      out.push(h('a', { class: `btn${compact ? '' : ' btn-lg'}`, href: `#/continue/${j.studioId}`, onclick: () => closeModal() }, 'Buka proyek'));
+    } else if (['FAILED', 'CANCELLED'].includes(j.status) || (j.status === 'RENDERED' && !j.queueStatus && !j.postedAt)) {
       btn(j.status === 'RENDERED' ? 'Render ulang' : 'Render lagi', () => act(j, 'render', {}, 'Masuk antrean render'), 'ghost');
     }
     if (!ACTIVE.includes(j.status) && !j.queueStatus && !j.postedAt) {
@@ -177,7 +180,9 @@ function hubApp() {
   function statusLines(j) {
     const out = [];
     const p = (text, cls = 'small') => out.push(h('p', { class: cls }, ...[text].flat()));
-    if (j.status === 'RENDERING') {
+    if (j.status === 'RENDERING' && j.format === 'studio') {
+      p(['Dirender oleh Claude di Studio (HD). ', j.studioId ? h('a', { href: `#/continue/${j.studioId}` }, 'Buka proyek →') : ''], 'small muted');
+    } else if (j.status === 'RENDERING') {
       out.push(h('div', { class: 'bar' }, h('div', { 'data-w': j.progress })));
       p(`${Math.round(j.progress * 100)}% · sisa ±${fmtEta(j.eta)}`);
     }
@@ -506,11 +511,14 @@ function hubApp() {
           thumb(j, 'sm'),
           h('div', { class: 'grow' },
             h('div', { class: 'row' }, h('b', { class: 'clip' }, j.title), badgeEl(j)),
-            j.status === 'RENDERING'
-              ? [h('div', { class: 'bar' }, h('div', { 'data-w': j.progress })), h('p', { class: 'small muted' }, `${Math.round(j.progress * 100)}% · sisa ±${fmtEta(j.eta)}`)]
-              : h('p', { class: 'small muted' }, 'Menunggu giliran')),
+            j.status === 'RENDERING' && j.format === 'studio'
+              ? [h('div', { class: 'bar indeterminate' }, h('div')), h('p', { class: 'small muted' }, 'Dirender oleh Claude (HD) · ',
+                j.studioId ? h('a', { href: `#/continue/${j.studioId}` }, 'buka proyek') : 'proyek Studio')]
+              : j.status === 'RENDERING'
+                ? [h('div', { class: 'bar' }, h('div', { 'data-w': j.progress })), h('p', { class: 'small muted' }, `${Math.round(j.progress * 100)}% · sisa ±${fmtEta(j.eta)}`)]
+                : h('p', { class: 'small muted' }, 'Menunggu giliran')),
           h('div', { class: 'actions' }, h('button', { class: 'ghost small', onclick: () => openJob(j.id) }, 'Detail'), ...actionButtons(j, { compact: true }))))
-        : [h('p', { class: 'muted small empty' }, 'Tidak ada render yang berjalan. Unggah zip untuk mulai.')]));
+        : [h('p', { class: 'muted small empty' }, 'Tidak ada render yang berjalan. Unggah zip, atau klik Render final di proyek Studio.')]));
       applyBars(active);
 
       const done = state.jobs.filter((j) => !ACTIVE.includes(j.status)).slice(0, 5);
@@ -670,6 +678,7 @@ function hubApp() {
     $('topActions').replaceChildren();
     const scratchInfo = h('span', { class: 'muted small' });
     const finalInfo = h('span', { class: 'muted small' });
+    const continueInfo = h('span', { class: 'muted small' });
     view.append(h('section', { class: 'gen-grid' },
       h('a', { class: 'skill-card gen-card', href: '#/scratch' },
         h('span', { class: 'skill-emoji big' }, '✨'),
@@ -677,10 +686,16 @@ function hubApp() {
         h('span', { class: 'muted' }, 'Mulai dari ide. Pilih jenis video (Rani & Reno, Explainer 3D, Horor, Pixel, …), lalu Claude menulis naskah, kamu kirim audio .wav, revisi lewat chat, sampai preview jadi.'),
         scratchInfo,
         h('span', { class: 'skill-go' }, 'Buka →')),
+      h('a', { class: 'skill-card gen-card', href: '#/continue' },
+        h('span', { class: 'skill-emoji big' }, '💬'),
+        h('b', {}, 'Continue Previous Project'),
+        h('span', { class: 'muted' }, 'Lanjutkan chat proyek sebelumnya: kirim audio, minta revisi, render preview, atau render final. Cari berdasarkan judul.'),
+        continueInfo,
+        h('span', { class: 'skill-go' }, 'Buka →')),
       h('a', { class: 'skill-card gen-card', href: '#/final' },
         h('span', { class: 'skill-emoji big' }, '🎞️'),
         h('b', {}, 'Render Final Video'),
-        h('span', { class: 'muted' }, 'Render versi final di server (GPU), lalu publish ke Facebook. Upload zip hasil hub:pack, atau kirim langsung dari proyek di Generate from Scratch.'),
+        h('span', { class: 'muted' }, 'Render versi final HD, lalu publish ke Facebook. Upload zip hasil hub:pack, atau klik Render final di proyek Studio.'),
         finalInfo,
         h('span', { class: 'skill-go' }, 'Buka →'))));
 
@@ -689,19 +704,24 @@ function hubApp() {
       const ready = state.jobs.filter((j) => j.status === 'RENDERED' && !j.posted_at).length;
       finalInfo.textContent = [active ? `${active} sedang diproses` : 'Antrean kosong', ready ? `${ready} siap publish` : ''].filter(Boolean).join(' · ');
       const running = studio.sessions.filter((x) => x.status === 'running').length;
-      scratchInfo.textContent = studio.sessions.length
+      scratchInfo.textContent = `${studio.meta?.skills.length ?? '…'} jenis video`;
+      continueInfo.textContent = studio.sessions.length
         ? `${studio.sessions.length} proyek${running ? ` · ${running} sedang dikerjakan` : ''}`
         : 'Belum ada proyek';
     }
     update();
-    loadStudioSessions().then(() => route === 'generate' && update()).catch(() => { });
+    Promise.all([loadStudioSessions(), loadStudioMeta()]).then(() => route === 'generate' && update()).catch(() => { });
     return { update };
   }
 
   function buildAgent(view, args = []) {
     const [mode, param] = args;
     if (mode === 'new' && param) return buildStudioNew(view, param);
-    if (mode === 'p' && param) return buildStudioProject(view, param);
+    if (mode === 'p' && param) { // alamat lama
+      history.replaceState(null, '', `#/continue/${encodeURIComponent(param)}`);
+      route = 'continue';
+      return buildStudioProject(view, param);
+    }
     return buildStudioHome(view);
   }
 
@@ -709,46 +729,74 @@ function hubApp() {
     return h('section', { class: 'card agent-empty' }, h('div', { class: 'spinner' }), h('p', { class: 'muted small' }, text));
   }
 
-  // --- beranda Studio: pilih skill + daftar proyek ---
+  function studioWarnings(meta) {
+    const warns = [];
+    if (!meta.skills.length) warns.push(['Tidak ada skill di ', h('code', {}, `${meta.root}/.claude/skills`), '. Jalankan ', h('code', {}, 'bash fbpro-sync.sh'), ' dari laptop.']);
+    if (!meta.instances.list.length) warns.push(['Belum ada akun Claude di ', h('code', {}, '~/claude-instances'), ' server.']);
+    if (meta.provider?.mode === 'gateway') {
+      warns.push(['Studio memakai gateway API ', h('code', {}, meta.provider.host), meta.provider.model ? [' · model ', h('code', {}, meta.provider.model)] : '', '. Proyek lama tetap bisa dilanjutkan.']);
+    }
+    return warns.map((w) => h('p', { class: 'hint small' }, '⚠️ ', ...w));
+  }
+
+  // --- Generate from Scratch: pilih jenis video ---
   function buildStudioHome(view) {
     const reload = h('button', { class: 'ghost small', onclick: () => paint(true) }, '↻ Muat ulang');
     $('topActions').replaceChildren(reload);
     const skillsBox = h('section', { class: 'skill-grid' });
-    const listBox = h('div');
-    const countEl = h('span', { class: 'muted small' });
-    const searchEl = h('input', { type: 'search', class: 'search', placeholder: 'Cari judul proyek…', 'aria-label': 'Cari judul proyek' });
-    searchEl.addEventListener('input', () => paintList());
-    const listCard = h('section', { class: 'card' },
-      h('div', { class: 'card-head' }, h('div', { class: 'row' }, h('b', {}, 'Semua proyek'), countEl), searchEl),
-      listBox);
     const warn = h('div');
     view.append(
       warn,
-      h('h2', { class: 'section-title' }, 'Buat video baru'), skillsBox,
-      h('h2', { class: 'section-title' }, 'Riwayat proyek'), listCard,
+      h('h2', { class: 'section-title' }, 'Pilih jenis video'), skillsBox,
+      h('p', { class: 'muted small' }, 'Mau melanjutkan proyek yang sudah ada? ', h('a', { href: '#/continue' }, 'Continue previous project →')),
     );
     skillsBox.append(loadingCard('Memuat skill…'));
 
     async function paint(force) {
       reload.disabled = true;
       try {
-        const [meta] = await Promise.all([loadStudioMeta(force), loadStudioSessions()]);
+        const meta = await loadStudioMeta(force);
         if (route !== 'scratch') return;
-        const warns = [];
-        if (!meta.skills.length) warns.push(['Tidak ada skill di ', h('code', {}, `${meta.root}/.claude/skills`), '. Jalankan ', h('code', {}, 'bash fbpro-sync.sh'), ' dari laptop.']);
-        if (!meta.instances.list.length) warns.push(['Belum ada akun Claude di ', h('code', {}, '~/claude-instances'), ' server.']);
-        if (meta.provider?.mode === 'gateway') {
-          warns.push([`Studio memakai gateway API `, h('code', {}, meta.provider.host), meta.provider.model ? [' · model ', h('code', {}, meta.provider.model)] : '', '. Proyek lama tetap bisa dilanjutkan.']);
-        }
-        warn.replaceChildren(...warns.map((w) => h('p', { class: 'hint small' }, '⚠️ ', ...w)));
+        warn.replaceChildren(...studioWarnings(meta));
         skillsBox.replaceChildren(...meta.skills.map((s) => h('a', { class: 'skill-card', href: `#/scratch/new/${s.id}` },
           h('span', { class: 'skill-emoji' }, s.emoji),
           h('b', {}, s.label),
           h('span', { class: 'muted small' }, s.blurb),
           h('span', { class: 'skill-go small' }, 'Mulai →'))));
-        paintList();
       } catch (err) {
         skillsBox.replaceChildren(h('p', { class: 'small err' }, `Gagal memuat Studio: ${err.message}`));
+      } finally {
+        reload.disabled = false;
+      }
+    }
+    paint(false);
+    return { update() { } };
+  }
+
+  // --- Continue Previous Project: cari & pilih chat proyek sebelumnya ---
+  function buildContinue(view, args = []) {
+    if (args[0]) return buildStudioProject(view, args[0]);
+    const reload = h('button', { class: 'ghost small', onclick: () => paint(true) }, '↻ Muat ulang');
+    $('topActions').replaceChildren(reload);
+    const listBox = h('div');
+    const countEl = h('span', { class: 'muted small' });
+    const searchEl = h('input', { type: 'search', class: 'search', placeholder: 'Cari judul proyek…', 'aria-label': 'Cari judul proyek' });
+    searchEl.addEventListener('input', () => paintList());
+    const warn = h('div');
+    view.append(warn, h('section', { class: 'card' },
+      h('div', { class: 'card-head' }, h('div', { class: 'row' }, h('b', {}, 'Semua proyek'), countEl), searchEl),
+      listBox));
+    listBox.append(loadingCard('Memuat proyek…'));
+
+    async function paint(force) {
+      reload.disabled = true;
+      try {
+        const [meta] = await Promise.all([loadStudioMeta(force), loadStudioSessions()]);
+        if (route !== 'continue') return;
+        warn.replaceChildren(...studioWarnings(meta));
+        paintList();
+      } catch (err) {
+        listBox.replaceChildren(h('p', { class: 'small err' }, `Gagal memuat proyek: ${err.message}`));
       } finally {
         reload.disabled = false;
       }
@@ -763,14 +811,17 @@ function hubApp() {
         list.length
           ? h('div', { class: 'project-list' }, list.map((s) => {
             const k = skillOf(s.skill);
-            return h('a', { class: 'project-row', href: `#/scratch/p/${s.id}` },
+            return h('a', { class: 'project-row', href: `#/continue/${s.id}` },
               h('span', { class: 'project-emoji' }, k.emoji),
               h('div', { class: 'grow' },
                 h('div', { class: 'row' }, h('b', { class: 'clip' }, s.title), sessionBadge(s)),
                 h('span', { class: 'muted small clip' }, `${k.label} · ${fmtAgo(s.updatedAt)}${s.fileCount ? ` · ${s.fileCount} file` : ''}`),
-                s.preview ? h('span', { class: 'small clip project-preview' }, s.preview.replace(/[`*]+/g, '')) : null));
+                s.preview ? h('span', { class: 'small clip project-preview' }, s.preview.replace(/[`*]+/g, '')) : null),
+              h('span', { class: 'skill-go small' }, 'Lanjutkan →'));
           }))
-          : h('p', { class: 'muted small empty' }, q ? `Tidak ada proyek dengan judul "${searchEl.value.trim()}".` : 'Belum ada proyek. Pilih jenis video di atas untuk mulai.'),
+          : h('p', { class: 'muted small empty' }, q
+            ? `Tidak ada proyek dengan judul "${searchEl.value.trim()}".`
+            : ['Belum ada proyek. ', h('a', { href: '#/scratch' }, 'Mulai dari Generate from Scratch →')]),
       );
     }
 
@@ -778,7 +829,7 @@ function hubApp() {
     const timer = setInterval(async () => {
       if (document.hidden) return;
       await loadStudioSessions().catch(() => { });
-      if (route === 'scratch') paintList();
+      if (route === 'continue') paintList();
     }, 5000);
     return { update() { }, destroy: () => clearInterval(timer) };
   }
@@ -819,7 +870,7 @@ function hubApp() {
           try {
             const r = await api('/api/studio/sessions', { skill: skillId, idea: idea.value, instanceId: inst?.value });
             studio.drafts.delete(`new:${skillId}`);
-            location.hash = `#/scratch/p/${r.session.id}`;
+            location.hash = `#/continue/${r.session.id}`;
           } catch (err) {
             notice(err.message, 'err');
             btn.disabled = false;
@@ -872,7 +923,7 @@ function hubApp() {
       class: 'chip small',
       onclick: () => {
         // skill yang didukung Render Hub: render final lewat antrean Render Video, bukan oleh Claude
-        if (t === FINAL_TEXT && s?.final?.hub) return openFinalModal();
+        if (t === FINAL_TEXT) return openFinalModal();
         text.value = t;
         text.dispatchEvent(new Event('input'));
         text.focus();
@@ -890,7 +941,7 @@ function hubApp() {
     view.append(h('div', { class: 'studio-layout' },
       h('div', { class: 'studio-main' }, head, h('section', { class: 'card studio-chat' }, msgs, live, form)),
       filesBox), fileInput);
-    $('topActions').replaceChildren(h('a', { class: 'small', href: '#/scratch' }, '← Semua proyek'));
+    $('topActions').replaceChildren(h('a', { class: 'small', href: '#/continue' }, '← Semua proyek'));
     msgs.append(loadingCard('Memuat proyek…'));
 
     const autoGrow = () => {
@@ -1094,8 +1145,7 @@ function hubApp() {
 
     function finalAction(running) {
       const f = s.final || {};
-      if (!f.hub) return null;
-      if (f.jobId) return h('a', { class: 'btn ghost small', href: '#/final', title: 'Lihat di Render Final Video' }, `🎞️ Render Video · job #${f.jobId}`);
+      if (f.jobId) return h('a', { class: 'btn ghost small', href: '#/final', title: 'Lihat di Render Final Video' }, `🎞️ Render Final · job #${f.jobId}`);
       if (!f.preview || running) return null;
       return h('button', { class: 'small primary', onclick: openFinalModal }, '🎞️ Render final');
     }
@@ -1106,11 +1156,11 @@ function hubApp() {
       if (s.status === 'running') return notice('Claude masih bekerja. Tunggu sampai selesai.', 'err');
       const err = h('p', { class: 'small err', hidden: true });
       const cancel = h('button', { type: 'button', class: 'ghost', onclick: closeModal }, 'Batal');
-      const ok = h('button', { type: 'button', class: 'primary' }, 'Ya, masukkan ke Render Video');
+      const ok = h('button', { type: 'button', class: 'primary' }, 'Ya, render final HD');
       ok.addEventListener('click', async () => {
         ok.disabled = true;
         cancel.disabled = true;
-        ok.textContent = 'Membungkus proyek (hub:pack)…';
+        ok.textContent = f.hub ? 'Membungkus proyek (hub:pack)…' : 'Memulai render…';
         err.hidden = true;
         try {
           const r = await api(`/api/studio/sessions/${id}/final`, {});
@@ -1118,7 +1168,9 @@ function hubApp() {
           closeModal();
           await refresh(true);
           location.hash = '#/final';
-          notice(`🎞️ "${r.job.title}" masuk antrean Render Video sebagai job #${r.job.id}`);
+          notice(f.hub
+            ? `🎞️ "${r.job.title}" masuk antrean Render Final Video sebagai job #${r.job.id}`
+            : `🎞️ Claude mulai merender "${r.job.title}" (job #${r.job.id}). Video otomatis siap di sini setelah selesai.`);
         } catch (e) {
           err.textContent = e.message;
           err.hidden = false;
@@ -1128,9 +1180,13 @@ function hubApp() {
         }
       });
       showModal(h('div', { class: 'confirm-modal' },
-        h('h2', {}, '🎞️ Render final di Render Video?'),
-        h('p', {}, 'Proyek ', h('code', {}, f.slug || '(slug belum diketahui)'), ' akan dibungkus dengan ', h('code', {}, 'hub:pack'),
-          ' lalu dimasukkan ke antrean ', h('b', {}, 'Render Final Video'), '. Di sana video dirender 1080×1920 memakai GPU server, lalu bisa dipublish ke Facebook atau diantrekan.'),
+        h('h2', {}, '🎞️ Render final HD?'),
+        f.hub
+          ? h('p', {}, 'Proyek ', h('code', {}, f.slug || '(slug belum diketahui)'), ' akan dibungkus dengan ', h('code', {}, 'hub:pack'),
+            ' lalu masuk antrean ', h('b', {}, 'Render Final Video'), ' dan dirender HD 1080×1920 memakai GPU server.')
+          : h('p', {}, 'Claude akan merender versi final ', h('b', {}, 'HD'), ' proyek ', h('code', {}, f.slug || '(slug belum diketahui)'),
+            ' di server. Job-nya langsung muncul di ', h('b', {}, 'Render Final Video'), ', dan videonya otomatis siap di sana setelah selesai.'),
+        h('p', { class: 'muted small' }, 'Setelah itu video bisa dipublish ke Facebook atau diantrekan. Render 4K tidak dipakai.'),
         f.preview ? null : h('p', { class: 'hint small' }, '⚠️ Belum ada video preview di proyek ini. Sebaiknya cek preview dulu.'),
         f.jobId ? h('p', { class: 'hint small' }, `Proyek ini pernah dikirim sebagai job #${f.jobId}.`) : null,
         err,
@@ -1204,7 +1260,7 @@ function hubApp() {
         apply((await api(`/api/studio/sessions/${id}`)).session);
       } catch (err) {
         if (/tidak ditemukan/i.test(err.message)) {
-          msgs.replaceChildren(h('div', { class: 'agent-empty' }, h('b', {}, 'Proyek tidak ditemukan'), h('a', { href: '#/scratch' }, '← Semua proyek')));
+          msgs.replaceChildren(h('div', { class: 'agent-empty' }, h('b', {}, 'Proyek tidak ditemukan'), h('a', { href: '#/continue' }, '← Semua proyek')));
           return;
         }
         schedule();
@@ -1228,7 +1284,7 @@ function hubApp() {
       try {
         await api(`/api/studio/sessions/${id}/delete`, {});
         notice('Proyek dihapus', 'ok');
-        location.hash = '#/scratch';
+        location.hash = '#/continue';
       } catch (err) {
         notice(err.message, 'err');
       }
@@ -1236,7 +1292,7 @@ function hubApp() {
 
     Promise.all([loadStudioMeta().catch(() => null), api(`/api/studio/sessions/${id}`)])
       .then(([, r]) => apply(r.session, true))
-      .catch((err) => msgs.replaceChildren(h('div', { class: 'agent-empty' }, h('b', {}, err.message), h('a', { href: '#/scratch' }, '← Semua proyek'))));
+      .catch((err) => msgs.replaceChildren(h('div', { class: 'agent-empty' }, h('b', {}, err.message), h('a', { href: '#/continue' }, '← Semua proyek'))));
     paintChips();
     requestAnimationFrame(autoGrow);
 
@@ -1250,9 +1306,25 @@ function hubApp() {
     };
   }
 
+  // ---------- sidebar: submenu Generate Video bisa dilipat ----------
+  const navGroup = document.querySelector('.nav-group');
+  const navToggle = $('navToggle');
+  function setSubmenuOpen(open, save = true) {
+    if (!navGroup) return;
+    navGroup.classList.toggle('collapsed', !open);
+    navToggle?.setAttribute('aria-expanded', String(open));
+    if (save) localStorage.setItem('hub.genOpen', open ? '1' : '0');
+  }
+  setSubmenuOpen(localStorage.getItem('hub.genOpen') !== '0', false);
+  navToggle?.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setSubmenuOpen(navGroup.classList.contains('collapsed'));
+  });
+
   // ---------- sidebar: badge proyek Studio yang sedang dikerjakan ----------
   function renderAgentSubmenu() {
-    const el = $('scratchBadge');
+    const el = $('continueBadge');
     if (!el) return;
     const running = studio.sessions.filter((x) => x.status === 'running').length;
     el.hidden = !running;
@@ -1270,6 +1342,7 @@ function hubApp() {
     }
     route = ROUTES[name] ? name : 'dashboard';
     const group = ROUTES[route].group;
+    if (group === 'generate' && navGroup?.classList.contains('collapsed')) setSubmenuOpen(true, false);
     for (const a of document.querySelectorAll('.nav a[data-route]')) {
       a.classList.toggle('on', a.dataset.route === route);
       a.classList.toggle('parent-on', a.dataset.route === group);

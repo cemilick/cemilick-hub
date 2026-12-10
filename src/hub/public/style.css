@@ -11,7 +11,7 @@
   --red: #e0574b;
   --blue: #4a90d9;
   --radius: 14px;
-  --sidebar: 240px;
+  --sidebar: 276px;
   font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
 }
 
@@ -1102,6 +1102,83 @@ img.mini,
 .nav a.parent-on {
   color: var(--green-2);
   font-weight: 600;
+}
+
+/* label sidebar selalu satu baris */
+.nav a>span:not(.ico):not(.nav-badge) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nav a .ico {
+  flex: none;
+}
+
+/* submenu yang bisa dilipat */
+.nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.nav-toggle {
+  margin-left: 6px;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  transition: transform .15s;
+}
+
+.nav-toggle:hover:not(:disabled) {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.nav-group #genBadge+.nav-toggle,
+.nav-group .nav-badge:not([hidden])+.nav-toggle {
+  margin-left: 6px;
+}
+
+.nav-group #genBadge[hidden]+.nav-toggle {
+  margin-left: auto;
+}
+
+.nav-group.collapsed .nav-toggle {
+  transform: rotate(-90deg);
+}
+
+.nav-group.collapsed .nav-sub {
+  display: none;
+}
+
+.nav-sub .ico {
+  width: 18px;
+  font-size: 13px;
+}
+
+/* progress tak tentu (render oleh Claude) */
+.bar.indeterminate>div {
+  width: 35%;
+  animation: bar-slide 1.4s ease-in-out infinite;
+}
+
+@keyframes bar-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(290%); }
+}
+
+a.btn.btn-lg {
+  padding: 8px 14px;
+  font-size: 14px;
 }
 
 /* link yang tampil seperti tombol kecil */

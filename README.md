@@ -85,12 +85,16 @@ SERVER (web, lewat Cloudflare Tunnel):
 
 ### Generate Video
 
-Menu **Generate Video** punya dua bagian (juga ada sebagai submenu di sidebar):
+Menu **Generate Video** (submenu bisa dilipat) berisi:
 
-- **Generate from Scratch** (Studio): dari ide sampai preview bersama Claude. Riwayat proyek bisa dicari berdasarkan judul.
-- **Render Final Video**: antrean render Render Hub (upload zip `hub:pack`).
+- **Generate from Scratch**: pilih jenis video (skill), tulis ide, lalu Claude mengerjakan naskah sampai preview.
+- **Continue Previous Project**: daftar semua proyek Studio dengan pencarian judul; klik untuk melanjutkan chat-nya.
+- **Render Final Video**: antrean render (upload zip `hub:pack` atau dari tombol Render final).
 
-Untuk proyek Explainer 3D, tombol **🎞️ Render final** di Studio membuka konfirmasi, lalu server menjalankan `hub:pack` untuk proyek itu dan memasukkannya langsung ke antrean Render Final Video. Skill lain (Rani & Reno, horor, pixel, what-if) belum punya format zip Render Hub, jadi render final-nya tetap dikerjakan Claude di chat.
+**Render final selalu HD** (1080×1920, atau 1920×1080 untuk video 16:9). Tombol **🎞️ Render final** di proyek Studio membuka konfirmasi, lalu:
+
+- **Explainer 3D**: server menjalankan `hub:pack` dan memasukkan proyek ke antrean worker (GPU server).
+- **Skill lain** (Rani & Reno, horor, pixel, what-if): job langsung muncul di Render Final Video sebagai "Dirender oleh Claude". Claude merender versi HD di proyeknya, Hub memantau `contents/<slug>/video/*.mp4`, lalu menyalin video ke job sehingga bisa dipublish/diarsip seperti biasa. Membatalkan job ini menghentikan Claude.
 
 ### Studio (Generate from Scratch)
 

@@ -65,10 +65,14 @@ export function createHubStore(db) {
       video_bytes = :bytes, duration = :duration, rendered_at = datetime('now'), updated_at = datetime('now') WHERE id = :id`),
     setStatus: db.prepare(`UPDATE render_jobs SET status = :status, error = :error, updated_at = datetime('now') WHERE id = :id`),
     requeue: db.prepare(`UPDATE render_jobs SET status = 'QUEUED', progress = 0, error = NULL, updated_at = datetime('now')
-      WHERE id = ? AND status IN ('FAILED','CANCELLED','RENDERED') AND queue_id IS NULL AND posted_at IS NULL`),
+      WHERE id = ? AND status IN ('FAILED','CANCELLED','RENDERED') AND format <> 'studio' AND queue_id IS NULL AND posted_at IS NULL`),
     cancelQueued: db.prepare(`UPDATE render_jobs SET status = 'CANCELLED', updated_at = datetime('now') WHERE id = ? AND status = 'QUEUED'`),
     recoverRendering: db.prepare(`UPDATE render_jobs SET status = 'QUEUED', progress = 0, updated_at = datetime('now')
-      WHERE status = 'RENDERING' RETURNING id`),
+      WHERE status = 'RENDERING' AND format <> 'studio' RETURNING id`),
+    // job 'studio' dirender oleh Claude di proyek Studio, bukan oleh worker
+    startExternal: db.prepare(`UPDATE render_jobs SET status = 'RENDERING', progress = 0, eta_sec = NULL, error = NULL,
+      render_started_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`),
+    listExternalRendering: db.prepare(`SELECT * FROM render_jobs WHERE status = 'RENDERING' AND format = 'studio' ORDER BY id`),
     setCaption: db.prepare(`UPDATE render_jobs SET caption = :caption, updated_at = datetime('now') WHERE id = :id`),
     setQueue: db.prepare(`UPDATE render_jobs SET queue_id = :queueId, updated_at = datetime('now') WHERE id = :id`),
     setPosted: db.prepare(`UPDATE render_jobs SET fb_video_id = :videoId, posted_at = datetime('now'), updated_at = datetime('now') WHERE id = :id`),
@@ -113,6 +117,8 @@ export function createHubStore(db) {
     requeue: (id) => Number(q.requeue.run(id).changes) > 0,
     cancelQueued: (id) => Number(q.cancelQueued.run(id).changes) > 0,
     recoverRendering: () => q.recoverRendering.all(),
+    startExternal: (id) => q.startExternal.run(id),
+    listExternalRendering: () => q.listExternalRendering.all(),
     setCaption: (id, caption) => q.setCaption.run({ id, caption }),
     setQueue: (id, queueId) => q.setQueue.run({ id, queueId }),
     setPosted: (id, videoId) => q.setPosted.run({ id, videoId }),

@@ -65,7 +65,9 @@ const SYSTEM_PROMPT = `Kamu dijalankan oleh "Studio" di Render Hub (web), di ser
 - Bila perlu keputusan user (pilih opsi cerita/hook, setujui naskah, revisi), tulis pilihannya bernomor di balasan lalu BERHENTI. User menjawab di pesan berikutnya.
 - Saat menunggu audio: sebutkan nama file .wav yang dibutuhkan dan tunjukkan teks yang harus dibacakan. User mengunggah audio lewat tombol lampiran; path-nya (folder inbox/) disebut di pesannya.
 - Sebut setiap file hasil dengan path relatif dari root proyek di dalam backtick, misalnya \`contents/<slug>/naskah/narasi.txt\` atau \`contents/<slug>/video/<slug>-preview.mp4\`, supaya Hub bisa menampilkan dan memutarnya.
-- Jangan memakai run_in_background (proses berhenti saat balasanmu selesai). Perintah sampai ±25 menit jalankan biasa dengan timeout Bash yang cukup (maks. 1800000 ms). Render yang lebih lama (mis. final 4K): jalankan \`nohup <perintah> > contents/<slug>/video/render.log 2>&1 &\`, laporkan bahwa render berjalan, lalu berhenti; user akan menanyakan statusnya (cek log dan file hasil).
+- Render final SELALU HD (1080x1920, atau 1920x1080 untuk 16:9). Jangan pernah render 4K (jangan pakai --4k), walaupun dokumen skill menyebut 4K.
+- Render final dimulai user lewat tombol "Render final" di Render Hub. Bila user meminta render final lewat chat biasa, sarankan tombol itu agar video masuk ke Render Final Video.
+- Jangan memakai run_in_background (proses berhenti saat balasanmu selesai). Perintah sampai ±25 menit jalankan biasa dengan timeout Bash yang cukup (maks. 1800000 ms). Render yang lebih lama: jalankan \`nohup <perintah> > contents/<slug>/video/render.log 2>&1 &\`, laporkan bahwa render berjalan, lalu berhenti; user akan menanyakan statusnya (cek log dan file hasil).
 - Balas ringkas dalam bahasa Indonesia.`;
 
 export class StudioError extends Error {
@@ -660,14 +662,27 @@ export function createStudio(opts) {
     return { path: `inbox/${id}/${name}`, name, size };
   }
 
-  /** Catat bahwa proyek sudah masuk antrean Render Video (dipanggil server setelah hub:pack). */
-  function markFinal(id, { jobId, slug, warnings = [] }) {
+  /** Catat job Render Final Video milik proyek ini (dipanggil server). */
+  function markFinal(id, { jobId, text }) {
     const s = getOr404(id);
     s.finalJobId = jobId;
-    const extra = warnings.map((w) => ` ⚠️ ${w}`).join('');
-    pushMsg(s, { role: 'system', text: `🎬 ${slug} dibungkus (hub:pack) dan masuk antrean Render Video sebagai job #${jobId}.${extra}` });
+    s.finalJobs = [...new Set([...(s.finalJobs || []), jobId])];
+    if (text) pushMsg(s, { role: 'system', text });
     saveNow(s);
     return view(s);
+  }
+
+  /** Pesan sistem dari Hub ke chat proyek. */
+  function note(id, text, error = false) {
+    const s = sessions.get(id);
+    if (!s) return;
+    pushMsg(s, { role: 'system', text, ...(error ? { error: true } : {}) });
+    saveNow(s);
+  }
+
+  function findByJob(jobId) {
+    for (const s of sessions.values()) if (s.finalJobId === jobId || s.finalJobs?.includes(jobId)) return s.id;
+    return null;
   }
 
   function resolveFile(rel) {
@@ -690,6 +705,8 @@ export function createStudio(opts) {
     saveUpload,
     resolveFile,
     markFinal,
+    note,
+    findByJob,
     finalInfo: (id) => finalInfo(getOr404(id)),
     isRunning: (id) => running.has(id),
     stopAll() {

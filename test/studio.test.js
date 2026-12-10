@@ -234,9 +234,12 @@ test('render final: slug, flag hub/preview, markFinal tersimpan', async () => {
   await until(() => !studio.isRunning(ex.id));
   assert.deepEqual(studio.get(ex.id).final, { slug: 'demo', hub: true, preview: true, jobId: null });
 
-  const s = studio.markFinal(ex.id, { jobId: 7, slug: 'demo', warnings: ['Caption tidak ditemukan'] });
+  const s = studio.markFinal(ex.id, { jobId: 7, text: 'masuk antrean job #7' });
   assert.equal(s.final.jobId, 7);
-  assert.match(s.messages.at(-1).text, /job #7.*Caption tidak ditemukan/);
+  assert.equal(s.messages.at(-1).text, 'masuk antrean job #7');
+  assert.equal(studio.findByJob(7), ex.id);
+  studio.note(ex.id, 'catatan hub', true);
+  assert.equal(studio.get(ex.id).messages.at(-1).error, true);
   const again = studioWith(root, () => ({})).studio;
   assert.equal(again.get(ex.id).final.jobId, 7);
 

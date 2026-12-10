@@ -14,22 +14,29 @@
     <aside id="sidebar" class="sidebar">
       <div class="brand">Render Hub</div>
       <nav class="nav">
-        <a href="#/dashboard" data-route="dashboard">Dashboard</a>
-        <a href="#/generate" data-route="generate">
-          <span>Generate Video</span>
-          <span id="genBadge" class="nav-badge" hidden>0</span>
-        </a>
-        <div class="nav-sub">
-          <a href="#/scratch" data-route="scratch">
-            <span>✨ Generate from Scratch</span>
-            <span id="scratchBadge" class="nav-badge" hidden>0</span>
+        <a href="#/dashboard" data-route="dashboard"><span class="ico" aria-hidden="true">📊</span><span>Dashboard</span></a>
+        <div class="nav-group">
+          <a href="#/generate" data-route="generate">
+            <span class="ico" aria-hidden="true">🎬</span>
+            <span>Generate Video</span>
+            <span id="genBadge" class="nav-badge" hidden>0</span>
+            <button id="navToggle" type="button" class="nav-toggle" aria-label="Buka/tutup submenu" aria-expanded="true">▾</button>
           </a>
-          <a href="#/final" data-route="final">
-            <span>🎞️ Render Final Video</span>
-            <span id="navBadge" class="nav-badge" hidden>0</span>
-          </a>
+          <div class="nav-sub">
+            <a href="#/scratch" data-route="scratch">
+              <span class="ico" aria-hidden="true">✨</span><span>Generate from Scratch</span>
+            </a>
+            <a href="#/continue" data-route="continue">
+              <span class="ico" aria-hidden="true">💬</span><span>Continue Previous Project</span>
+              <span id="continueBadge" class="nav-badge" hidden>0</span>
+            </a>
+            <a href="#/final" data-route="final">
+              <span class="ico" aria-hidden="true">🎞️</span><span>Render Final Video</span>
+              <span id="navBadge" class="nav-badge" hidden>0</span>
+            </a>
+          </div>
         </div>
-        <a href="#/history" data-route="history">History</a>
+        <a href="#/history" data-route="history"><span class="ico" aria-hidden="true">🕘</span><span>History</span></a>
       </nav>
       <div class="sidebar-foot">
         <div id="session" class="muted small"></div>

@@ -12,6 +12,7 @@ import { BundleError, extractBundle } from './bundle.js';
 import { PackError, packProject } from './pack.js';
 import { driveConfigured } from './gdrive.js';
 import { StudioError } from './studio.js';
+import { STUDIO_FORMAT, createStudioFinal } from './studioFinal.js';
 import { getInsights } from './insights.js';
 import { makeThumb, thumbPath } from './renderer.js';
 
@@ -48,6 +49,9 @@ export function startHubServer(deps) {
   const incoming = resolve(config.hub.dir, 'incoming');
   mkdirSync(jobsRoot, { recursive: true });
   mkdirSync(incoming, { recursive: true });
+  const studioFinalCtl = studio
+    ? createStudioFinal({ hubStore, studio, jobsRoot, notify: (text) => tg?.(text) })
+    : { start() { throw new HttpError(503, 'Studio tidak aktif'); }, cancel: () => false, stop() { } };
   const page = (name) => readFileSync(join(PUBLIC, name));
 
   const clientIp = (req) =>
@@ -96,6 +100,8 @@ export function startHubServer(deps) {
       id: j.id,
       slug: j.slug,
       title: j.title,
+      format: j.format,
+      studioId: j.format === STUDIO_FORMAT ? studio?.findByJob(j.id) ?? null : null,
       caption: j.caption,
       status: j.status,
       progress: j.progress,
@@ -176,16 +182,26 @@ export function startHubServer(deps) {
   }
 
   // Studio -> "Render final": hub:pack di server, lalu masuk antrean Render Video
+  // Studio -> "Render final" (selalu HD):
+  //   Explainer 3D  : hub:pack di server -> antrean worker (GPU)
+  //   skill lain    : job 'studio' -> Claude merender HD di proyeknya -> dipantau studioFinalCtl
   async function studioFinal(id) {
     const info = studio.finalInfo(id);
-    if (!info.hub) throw new HttpError(400, 'Skill ini belum bisa dirender oleh Render Hub. Minta Claude merender final di chat.');
     if (studio.isRunning(id)) throw new HttpError(409, 'Claude masih bekerja. Tunggu sampai selesai.');
     if (!info.slug) throw new HttpError(400, 'Slug proyek belum diketahui (belum ada file di contents/<slug>/).');
     if (info.jobId) {
       const prev = hubStore.getJob(info.jobId);
       if (prev && !['FAILED', 'CANCELLED'].includes(prev.status)) {
-        throw new HttpError(409, `Proyek ini sudah ada di Render Video (job #${prev.id}, ${prev.status}).`);
+        throw new HttpError(409, `Proyek ini sudah ada di Render Final Video (job #${prev.id}, ${prev.status}).`);
       }
+    }
+    if (!info.hub) {
+      const job = studioFinalCtl.start(id, { slug: info.slug, title: topicTitle(info.slug) || studio.get(id).title });
+      const session = studio.markFinal(id, {
+        jobId: job.id,
+        text: `🎞️ Render final HD dimulai. Pantau di Render Final Video (job #${job.id}); video otomatis masuk ke sana setelah selesai.`,
+      });
+      return { job: jobView(job), session };
     }
     let packed;
     try {
@@ -200,10 +216,23 @@ export function startHubServer(deps) {
     packed.zip.writeZip(zipTmp);
     try {
       const job = await ingestZip(zipTmp, join(jobsRoot, `${Date.now()}-${name}`));
-      const session = studio.markFinal(id, { jobId: job.id, slug: info.slug, warnings: packed.warnings });
+      const extra = packed.warnings.map((w) => ` ⚠️ ${w}`).join('');
+      const session = studio.markFinal(id, {
+        jobId: job.id,
+        text: `🎬 ${info.slug} dibungkus (hub:pack) dan masuk antrean Render Final Video sebagai job #${job.id} (HD 1080×1920, GPU server).${extra}`,
+      });
       return { job: jobView(job), session };
     } finally {
       await rm(zipTmp, { force: true }).catch(() => { });
+    }
+  }
+
+  function topicTitle(slug) {
+    try {
+      const f = join(studio.root, 'topics', `${slug}.json`);
+      return existsSync(f) ? String(JSON.parse(readFileSync(f, 'utf8')).title || '').slice(0, 200) : '';
+    } catch {
+      return '';
     }
   }
 
@@ -312,11 +341,16 @@ export function startHubServer(deps) {
 
     switch (action) {
       case 'render': {
+        if (j.format === STUDIO_FORMAT) throw new HttpError(409, 'Video ini dirender oleh Claude. Buka proyeknya di Studio lalu klik Render final lagi.');
         if (!hubStore.requeue(id)) throw new HttpError(409, 'Job tidak bisa dirender ulang (sedang antre/render, atau sudah dijadwalkan/tayang)');
         worker.kick();
         return json(res, 200, { ok: true });
       }
       case 'cancel': {
+        if (j.format === STUDIO_FORMAT) {
+          if (!studioFinalCtl.cancel(id)) throw new HttpError(409, 'Job tidak sedang dirender');
+          return json(res, 200, { ok: true });
+        }
         if (!worker.cancel(id)) throw new HttpError(409, 'Job tidak sedang antre/render');
         return json(res, 200, { ok: true });
       }
@@ -481,5 +515,6 @@ export function startHubServer(deps) {
   server.listen(config.hub.port, config.hub.host, () =>
     console.log(`[hub] Render Hub berjalan di http://${config.hub.host}:${config.hub.port}`),
   );
+  server.on('close', () => studioFinalCtl.stop());
   return server;
 }
