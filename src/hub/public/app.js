@@ -1145,8 +1145,14 @@ function hubApp() {
 
     function finalAction(running) {
       const f = s.final || {};
-      if (f.jobId) return h('a', { class: 'btn ghost small', href: '#/final', title: 'Lihat di Render Final Video' }, `🎞️ Render Final · job #${f.jobId}`);
-      if (!f.preview || running) return null;
+      if (running) return null;
+      const retry = f.jobId && ['FAILED', 'CANCELLED'].includes(f.jobStatus);
+      if (f.jobId && !retry) {
+        const label = f.jobPosted ? 'sudah tayang' : { QUEUED: 'antre', RENDERING: 'dirender', RENDERED: 'siap publish' }[f.jobStatus] || f.jobStatus || '';
+        return h('a', { class: 'btn ghost small', href: '#/final', title: 'Lihat di Render Final Video' }, `🎞️ Job #${f.jobId}${label ? ` · ${label}` : ''}`);
+      }
+      if (retry) return h('button', { class: 'small primary', onclick: openFinalModal, title: `Job #${f.jobId} ${f.jobStatus === 'FAILED' ? 'gagal' : 'dibatalkan'}` }, '🔁 Coba render final lagi');
+      if (!f.preview) return null;
       return h('button', { class: 'small primary', onclick: openFinalModal }, '🎞️ Render final');
     }
 
@@ -1188,7 +1194,9 @@ function hubApp() {
             ' di server. Job-nya langsung muncul di ', h('b', {}, 'Render Final Video'), ', dan videonya otomatis siap di sana setelah selesai.'),
         h('p', { class: 'muted small' }, 'Setelah itu video bisa dipublish ke Facebook atau diantrekan. Render 4K tidak dipakai.'),
         f.preview ? null : h('p', { class: 'hint small' }, '⚠️ Belum ada video preview di proyek ini. Sebaiknya cek preview dulu.'),
-        f.jobId ? h('p', { class: 'hint small' }, `Proyek ini pernah dikirim sebagai job #${f.jobId}.`) : null,
+        f.jobId && ['FAILED', 'CANCELLED'].includes(f.jobStatus)
+          ? h('p', { class: 'hint small' }, `Job sebelumnya (#${f.jobId}) ${f.jobStatus === 'FAILED' ? 'gagal' : 'dibatalkan'}. Ini akan membuat job baru.`)
+          : null,
         err,
         h('div', { class: 'actions' }, cancel, ok)));
       ok.focus();

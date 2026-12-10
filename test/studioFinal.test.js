@@ -19,7 +19,7 @@ function setup({ running = false, status = 'idle' } = {}) {
   const notes = [];
   const sent = [];
   let clock = Date.now();
-  const sess = { id: 'sess-1', status, updatedAt: Date.now(), error: null, jobs: [] };
+  const sess = { id: 'sess-1', status, updatedAt: Date.now(), error: null, jobs: [], messages: [] };
   const studio = {
     root,
     send: (id, { text }) => sent.push(text),
@@ -56,7 +56,17 @@ test('render final oleh Claude: job RENDERING -> video stabil -> RENDERED + capt
   writeFileSync(join(dir, 'langit.mp4'), 'final-video');
   writeFileSync(join(t.root, 'contents', 'langit', 'caption.txt'), 'Caption final');
 
-  await t.ctl.tick(); // pertama: catat ukuran
+  t.sess.messages.push(
+    { id: 1, role: 'user', text: 'Render versi FINAL proyek ini sekarang' },
+    { id: 2, role: 'tool', text: 'Menjalankan: Render final HD' },
+    { id: 3, role: 'assistant', text: 'Render berjalan, perkiraan 12 menit.' },
+  );
+  await t.ctl.tick(); // pertama: catat ukuran + salin aktivitas Claude ke log job
+  const logText = readFileSync(join(job.dir, 'render.log'), 'utf8');
+  assert.match(logText, /langkah: Menjalankan: Render final HD/);
+  assert.match(logText, /Claude: Render berjalan/);
+  await t.ctl.tick();
+  assert.equal(readFileSync(join(job.dir, 'render.log'), 'utf8').match(/langkah:/g).length, 1, 'tidak dicatat dua kali'); 
   assert.equal(t.hub.getJob(job.id).status, 'RENDERING');
   t.setRunning(false);
   t.advance(30_000);
@@ -83,9 +93,10 @@ test('render final oleh Claude: gagal bila Claude error / tidak ada video; bisa 
   t2.sess.jobs.push(j2.id);
   await t2.ctl.tick();
   assert.equal(t2.hub.getJob(j2.id).status, 'RENDERING', 'masih ditunggu');
-  t2.advance(16 * 60_000);
+  t2.sess.messages.push({ id: 1, role: 'assistant', text: 'Mau pakai opsi 1 atau 2?' });
+  t2.advance(6 * 60_000);
   await t2.ctl.tick();
-  assert.match(t2.hub.getJob(j2.id).error, /tidak ditemukan/);
+  assert.match(t2.hub.getJob(j2.id).error, /Balasan terakhir: "Mau pakai opsi 1 atau 2\?"/);
 
   const t3 = setup({ running: true });
   const j3 = t3.ctl.start('sess-1', { slug: 'langit', title: 'Z' });

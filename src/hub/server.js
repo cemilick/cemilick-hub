@@ -201,7 +201,7 @@ export function startHubServer(deps) {
         jobId: job.id,
         text: `🎞️ Render final HD dimulai. Pantau di Render Final Video (job #${job.id}); video otomatis masuk ke sana setelah selesai.`,
       });
-      return { job: jobView(job), session };
+      return { job: jobView(job), session: withJob(session) };
     }
     let packed;
     try {
@@ -221,10 +221,21 @@ export function startHubServer(deps) {
         jobId: job.id,
         text: `🎬 ${info.slug} dibungkus (hub:pack) dan masuk antrean Render Final Video sebagai job #${job.id} (HD 1080×1920, GPU server).${extra}`,
       });
-      return { job: jobView(job), session };
+      return { job: jobView(job), session: withJob(session) };
     } finally {
       await rm(zipTmp, { force: true }).catch(() => { });
     }
+  }
+
+  /** Lengkapi info render final sesi dengan status job yang sebenarnya (job bisa dibatalkan/gagal/dihapus). */
+  function withJob(session) {
+    const f = session?.final;
+    if (!f?.jobId) return session;
+    const j = hubStore.getJob(f.jobId);
+    const final = j
+      ? { ...f, jobStatus: j.status, jobPosted: Boolean(j.posted_at) }
+      : { ...f, jobId: null, jobStatus: null, lastJobId: f.jobId }; // job sudah dihapus
+    return { ...session, final };
   }
 
   function topicTitle(slug) {
@@ -309,12 +320,12 @@ export function startHubServer(deps) {
     const m = /^\/api\/studio\/sessions\/([0-9a-f-]{36})(?:\/(message|stop|delete|upload|final))?$/.exec(path);
     if (!m) throw new HttpError(404, 'Tidak ditemukan');
     const [, id, action] = m;
-    if (req.method === 'GET' && !action) return json(res, 200, { session: studio.get(id) });
+    if (req.method === 'GET' && !action) return json(res, 200, { session: withJob(studio.get(id)) });
     if (req.method !== 'POST' || !action) throw new HttpError(405, 'Metode tidak didukung');
     switch (action) {
       case 'message': {
         const b = await body();
-        return json(res, 200, { session: studio.send(id, { text: b.text, attachments: b.attachments }) });
+        return json(res, 200, { session: withJob(studio.send(id, { text: b.text, attachments: b.attachments })) });
       }
       case 'final':
         return json(res, 201, await studioFinal(id));

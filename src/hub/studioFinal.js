@@ -2,14 +2,18 @@
 // job dibuat di Render Final Video dengan format 'studio' (status RENDERING), Claude merender versi HD
 // di proyek Studio, lalu pemantau ini menunggu file video final, menyalinnya ke folder job,
 // dan menandai job RENDERED (siap publish/arsip seperti job biasa).
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { copyFile } from 'node:fs/promises';
 import { join } from 'node:path';
+
+const oneLine = (t, n = 300) => String(t ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
+const mins = (ms) => `${Math.max(0, Math.round(ms / 60_000))} menit`;
 import { makeThumb, probe } from './renderer.js';
 
 export const STUDIO_FORMAT = 'studio';
 const MAX_HOURS = 6;
-const IDLE_FAIL_MS = 15 * 60_000; // Claude sudah selesai tapi video tak kunjung ada
+const IDLE_FAIL_MS = 5 * 60_000; // Claude sudah selesai tapi video tak kunjung ada
+const HEARTBEAT_MS = 2 * 60_000; // baris status berkala di log job
 const STABLE_MS = 20_000; // ukuran file tidak berubah selama ini = selesai ditulis
 
 export function finalPrompt(slug) {
@@ -30,6 +34,8 @@ const dbTime = (s) => (s ? Date.parse(`${String(s).replace(' ', 'T')}Z`) : Date.
 export function createStudioFinal({ hubStore, studio, jobsRoot, notify = () => {}, intervalMs = 20_000, now = Date.now }) {
   const lastSeen = new Map(); // jobId -> "size:mtime"
   const busy = new Set();
+  const lastBeat = new Map(); // jobId -> waktu baris status terakhir
+  const lastTail = new Map(); // jobId -> baris render.log (nohup) terakhir yang sudah dicatat
 
   function log(job, line) {
     try {
@@ -58,6 +64,47 @@ export function createStudioFinal({ hubStore, studio, jobsRoot, notify = () => {
       if (!best || st.mtimeMs > best.mtime) best = { file, size: st.size, mtime: st.mtimeMs };
     }
     return best;
+  }
+
+  /** Teruskan pesan chat proyek (langkah Claude, balasan, error) ke render.log job. Kursor disimpan di folder job. */
+  function mirrorChat(job, s) {
+    const cursorFile = join(job.dir, '.chat-cursor');
+    let cursor = 0;
+    try { cursor = Number(readFileSync(cursorFile, 'utf8')) || 0; } catch { /* belum ada */ }
+    if (!cursor) {
+      // mulai dari pesan user "Render versi FINAL ..." terakhir
+      const start = [...s.messages].reverse().find((m) => m.role === 'user' && /Render versi FINAL/.test(m.text || ''));
+      cursor = start ? start.id - 1 : (s.messages.at(-1)?.id ?? 0);
+    }
+    let last = cursor;
+    for (const m of s.messages) {
+      if (m.id <= cursor) continue;
+      last = m.id;
+      if (m.role === 'tool') log(job, `langkah: ${oneLine(m.text, 200)}${m.error ? `  ✖ ${oneLine(m.error, 200)}` : ''}`);
+      else if (m.role === 'assistant') log(job, `Claude: ${oneLine(m.text)}`);
+      else if (m.role === 'system') log(job, `sistem: ${oneLine(m.text)}`);
+    }
+    if (last !== cursor) {
+      try { writeFileSync(cursorFile, String(last)); } catch { /* opsional */ }
+    }
+  }
+
+  /** Baris terakhir render.log milik skill (render nohup) bila berubah. */
+  function mirrorSkillLog(job) {
+    const f = join(studio.root, 'contents', job.slug, 'video', 'render.log');
+    if (!existsSync(f)) return;
+    const lines = readFileSync(f, 'utf8').split(/\r?\n|\r/).map((l) => l.trim()).filter(Boolean);
+    const tail = lines.at(-1);
+    if (tail && lastTail.get(job.id) !== tail) {
+      lastTail.set(job.id, tail);
+      log(job, `render.log: ${oneLine(tail, 200)}`);
+    }
+  }
+
+  function heartbeat(job, text) {
+    if (now() - (lastBeat.get(job.id) || 0) < HEARTBEAT_MS) return;
+    lastBeat.set(job.id, now());
+    log(job, text);
   }
 
   function renderLogFresh(slug) {
@@ -99,8 +146,12 @@ export function createStudioFinal({ hubStore, studio, jobsRoot, notify = () => {
     if (now() - started > MAX_HOURS * 3600_000) return fail(job, sid, `Tidak selesai dalam ${MAX_HOURS} jam`);
 
     const running = studio.isRunning(sid);
+    const s = studio.get(sid);
+    mirrorChat(job, s);
+    mirrorSkillLog(job);
     const found = findVideo(job.slug, started);
     if (found) {
+      heartbeat(job, `video ditemukan (${(found.size / 1e6).toFixed(1)} MB), menunggu selesai ditulis${running ? ' dan Claude selesai' : ''}`);
       const key = `${found.size}:${found.mtime}`;
       const stable = lastSeen.get(job.id) === key && now() - found.mtime > STABLE_MS;
       lastSeen.set(job.id, key);
@@ -111,12 +162,15 @@ export function createStudioFinal({ hubStore, studio, jobsRoot, notify = () => {
       }
       return;
     }
-    if (running || renderLogFresh(job.slug)) return;
-    const s = studio.get(sid);
+    if (running) return heartbeat(job, `Claude masih bekerja (${mins(now() - started)} sejak mulai)`);
+    if (renderLogFresh(job.slug)) return heartbeat(job, `render berjalan di background (${mins(now() - started)} sejak mulai)`);
     if (s.status === 'error') return fail(job, sid, s.error || 'Claude berhenti dengan error');
-    if (now() - Math.max(s.updatedAt || 0, started) > IDLE_FAIL_MS) {
-      return fail(job, sid, `Claude sudah selesai tetapi video final contents/${job.slug}/video/*.mp4 tidak ditemukan. Cek chat proyek.`);
+    const idle = now() - Math.max(s.updatedAt || 0, started);
+    if (idle > IDLE_FAIL_MS) {
+      const reply = [...s.messages].reverse().find((m) => m.role === 'assistant');
+      return fail(job, sid, `Claude berhenti tanpa menghasilkan contents/${job.slug}/video/${job.slug}.mp4.${reply ? ` Balasan terakhir: "${oneLine(reply.text, 240)}"` : ''} Balas di chat proyek lalu klik Render final lagi.`);
     }
+    heartbeat(job, `Claude sudah berhenti tetapi video final belum ada; menunggu ${mins(IDLE_FAIL_MS - idle)} lagi sebelum dianggap gagal`);
   }
 
   async function tick() {
