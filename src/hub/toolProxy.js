@@ -148,17 +148,50 @@ export function parseToolText(text, tools = []) {
   return { content, stopReason: hasTool ? 'tool_use' : 'end_turn' };
 }
 
+const SHELL_FENCE_RE = /```(?:bash|sh|shell|zsh|console|powershell|ps1|cmd)?\s*\n[\s\S]*?```/i;
+/** Model menulis perintah sebagai blok kode, bukan <function_calls>: minta ulang sekali. */
+export function needsToolRetry(text, tools) {
+  return tools.length > 0 && !CALLS_OPEN_RE.test(text) && SHELL_FENCE_RE.test(text);
+}
+export const RETRY_PROMPT = 'Perintah di atas TIDAK dijalankan karena ditulis sebagai blok kode markdown. Jangan menulis hasilnya sendiri. Tulis ulang sekarang HANYA sebagai blok <function_calls> dengan <invoke name="Bash"> (atau tool lain yang sesuai), lalu berhenti.';
+
 /** Bangun body request ke gateway dari request Claude Code. */
+/** Pengingat singkat format tool; ditempel di pesan user terakhir karena sebagian gateway mengabaikan/memotong system prompt. */
+export function toolReminder(tools) {
+  const sig = tools.map((t) => {
+    const props = Object.keys(t.input_schema?.properties || {});
+    const req = new Set(t.input_schema?.required || []);
+    return `${t.name}(${props.map((k) => (req.has(k) ? k : `${k}?`)).join(', ')})`;
+  }).join('; ');
+  return `<system-reminder>
+Tools available: ${sig}
+To run a tool you MUST write exactly:
+<function_calls>
+<invoke name="Bash">
+<parameter name="command">ls -la</parameter>
+<parameter name="description">List files</parameter>
+</invoke>
+</function_calls>
+A command inside a markdown code block (\`\`\`bash ...\`\`\`) is NOT executed. After </function_calls> stop and wait for <function_results>. Never invent tool output.
+</system-reminder>`;
+}
+
 export function upstreamBody(req) {
   const tools = Array.isArray(req.tools) ? req.tools.filter((t) => t.name && t.input_schema) : [];
   const sys = typeof req.system === 'string' ? req.system : (req.system || []).map((b) => b.text || '').join('\n\n');
   const system = tools.length ? `${sys}\n\n${TOOL_PROMPT(tools)}` : sys;
+  const messages = toTextMessages(req.messages || []);
+  const last = messages.at(-1);
+  if (tools.length && last?.role === 'user') {
+    const arr = typeof last.content === 'string' ? [{ type: 'text', text: last.content }] : last.content;
+    last.content = [...arr, { type: 'text', text: toolReminder(tools) }];
+  }
   const body = {
     model: req.model,
     max_tokens: req.max_tokens || 8192,
     stream: true,
     system,
-    messages: toTextMessages(req.messages || []),
+    messages,
   };
   if (typeof req.temperature === 'number') body.temperature = req.temperature;
   const stops = [...(req.stop_sequences || []), ...(tools.length ? ['</function_calls>'] : [])];
@@ -269,12 +302,11 @@ export function startToolProxy({ baseUrl, apiKey, log = () => { }, fetchImpl = f
         ping = setInterval(() => sse(res, 'ping', { type: 'ping' }), 10_000); // jaga koneksi selama menunggu gateway
       }
       const t0 = Date.now();
-      let up;
-      try {
+      const call = async (b) => {
         const r = await fetchImpl(`${upstream}/v1/messages`, {
           method: 'POST',
           headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json', accept: 'text/event-stream' },
-          body: JSON.stringify(body),
+          body: JSON.stringify(b),
         });
         if (!r.ok) {
           const detail = await r.text();
@@ -283,7 +315,25 @@ export function startToolProxy({ baseUrl, apiKey, log = () => { }, fetchImpl = f
           err.body = detail;
           throw err;
         }
-        up = await readUpstream(r);
+        return readUpstream(r);
+      };
+      let up;
+      try {
+        up = await call(body);
+        if (!up.nativeBlocks.length && needsToolRetry(up.text, tools)) {
+          log('model menulis perintah sebagai blok kode; minta ulang dalam format <function_calls>');
+          const retry = await call({
+            ...body,
+            messages: [...body.messages, { role: 'assistant', content: up.text }, { role: 'user', content: `${RETRY_PROMPT}\n\n${toolReminder(tools)}` }],
+          });
+          if (retry.nativeBlocks.length || CALLS_OPEN_RE.test(retry.text)) {
+            retry.usage = {
+              input_tokens: (up.usage.input_tokens || 0) + (retry.usage.input_tokens || 0),
+              output_tokens: (up.usage.output_tokens || 0) + (retry.usage.output_tokens || 0),
+            };
+            up = retry;
+          } else log('ulangan juga tanpa <function_calls>; jawaban teks diteruskan');
+        }
       } catch (err) {
         clearInterval(ping);
         log(`gagal: ${err.message}`);

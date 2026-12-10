@@ -111,3 +111,39 @@ test('proxy end-to-end: gateway palsu yang hanya bisa teks -> Claude Code meneri
   await proxy.close();
   gw.close();
 });
+
+test('proxy: perintah dalam blok kode markdown -> diminta ulang sekali; pengingat format ada di pesan user terakhir', async () => {
+  const seen = [];
+  const gw = createServer((req, res) => {
+    let b = '';
+    req.on('data', (d) => { b += d; });
+    req.on('end', () => {
+      const body = JSON.parse(b);
+      seen.push(body);
+      const retry = JSON.stringify(body.messages).includes('TIDAK dijalankan karena ditulis sebagai blok kode');
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(sseOf(retry
+        ? '<function_calls>\n<invoke name="Bash">\n<parameter name="command">echo ulang</parameter>\n</invoke>\n'
+        : 'Saya jalankan:\n```bash\necho ulang\n```\n\nOutput: ulang'));
+    });
+  });
+  await new Promise((r) => gw.listen(0, '127.0.0.1', r));
+  const proxy = startToolProxy({ baseUrl: `http://127.0.0.1:${gw.address().port}`, apiKey: 'k' });
+  const url = await proxy.ready;
+  const j = await (await fetch(`${url}/v1/messages`, {
+    method: 'POST', headers: { 'x-api-key': proxy.token },
+    body: JSON.stringify({ model: 'm', max_tokens: 10, tools: TOOLS, messages: [{ role: 'user', content: 'jalankan echo' }] }),
+  })).json();
+  assert.equal(seen.length, 2, 'diminta ulang tepat sekali');
+  assert.match(JSON.stringify(seen[0].messages.at(-1)), /system-reminder[\s\S]*Bash\(command\?, timeout\?\)/);
+  assert.equal(j.stop_reason, 'tool_use');
+  assert.equal(j.content.find((c) => c.type === 'tool_use').input.command, 'echo ulang');
+  assert.ok(!JSON.stringify(j).includes('Output: ulang'), 'jawaban blok kode tidak diteruskan');
+
+  // jawaban teks biasa (tanpa blok kode perintah) tidak diulang
+  seen.length = 0;
+  const plain = parseToolText('Naskah sudah siap, silakan rekam audio.', TOOLS);
+  assert.equal(plain.stopReason, 'end_turn');
+  await proxy.close();
+  gw.close();
+});

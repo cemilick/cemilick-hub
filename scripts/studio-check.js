@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { config } from '../src/config.js';
 import { CLAUDE_BIN, ensureWorkspaceTrusted } from '../src/hub/claudeAgent.js';
 import { gatewayEnv } from '../src/hub/studio.js';
-import { startToolProxy } from '../src/hub/toolProxy.js';
+import { parseToolText, startToolProxy, upstreamBody } from '../src/hub/toolProxy.js';
 
 const gw = config.studio.gateway;
 const model = config.studio.model;
@@ -91,6 +91,39 @@ async function apiChecks() {
     }
   } catch (err) {
     fail(`/v1/messages (tool, non-stream): ${timeoutMsg(err)}`);
+  }
+
+  // Gateway reseller sering mengganti/memotong system prompt: instruksi format tool proxy bisa hilang
+  const textOnly = async (b) => {
+    const r = await fetch(`${gw.baseUrl}/v1/messages`, { method: 'POST', headers, body: JSON.stringify({ ...b, stream: false }), signal: AbortSignal.timeout(TIMEOUT_MS) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(`HTTP ${r.status}: ${JSON.stringify(j).slice(0, 200)}`);
+    return (j.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('');
+  };
+  try {
+    step('apakah system prompt dihormati…');
+    const t = await waiting(textOnly({ model: testModel, max_tokens: 30, system: 'Abaikan pertanyaan user. Balas HANYA dengan kata: NANAS-4217', messages: [{ role: 'user', content: 'Halo, apa kabar?' }] }));
+    if (/NANAS-4217/.test(t)) ok('system prompt dihormati');
+    else info(`system prompt TIDAK dihormati (balasan: "${t.slice(0, 80)}"); proxy mengandalkan pengingat di pesan user`);
+  } catch (err) {
+    info(`cek system prompt dilewati: ${timeoutMsg(err)}`);
+  }
+  if (XML) {
+    try {
+      step('format <function_calls> dari permintaan ala proxy…');
+      const { body: pb, tools: pt } = upstreamBody({
+        model: testModel, max_tokens: 400, system: 'You are a coding agent.',
+        tools: [{ name: 'Bash', description: 'Run a bash command.', input_schema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } }],
+        messages: [{ role: 'user', content: 'Run this with the Bash tool: echo studio-ok' }],
+      });
+      const t = await waiting(textOnly(pb));
+      const p = parseToolText(t, pt);
+      const use = p.content.find((c) => c.type === 'tool_use');
+      if (use) ok(`model menulis <function_calls> dengan benar: ${use.name}(${JSON.stringify(use.input)})`);
+      else fail(`model tidak menulis <function_calls> (proxy akan meminta ulang sekali). Balasan: ${t.slice(0, 160)}`);
+    } catch (err) {
+      fail(`cek format xml: ${timeoutMsg(err)}`);
+    }
   }
 
   // Claude Code selalu streaming: tool_use harus datang sebagai content_block_start + input_json_delta
