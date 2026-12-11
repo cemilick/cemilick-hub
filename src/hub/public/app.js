@@ -1153,6 +1153,32 @@ function hubApp() {
         previews.length ? h('div', { class: 'msg-files' }, previews) : null);
     }
 
+    /** Pilih "mesin" proyek (akun Claude asli / gateway); riwayat ikut dipindah. */
+    function engineSelect(running) {
+      const inst = studio.meta?.instances;
+      if (!inst || inst.list.length < 2) return null;
+      const host = studio.meta.provider?.host || 'gateway';
+      const label = (i) => (i === 'gateway' ? `🌐 ${host}` : `🟣 Claude · ${i}`);
+      const sel = h('select', {
+        class: 'select small engine-select', disabled: running || Boolean(lockedJob()),
+        title: running ? 'Hentikan Claude dulu untuk mengganti mesin' : 'Mesin yang mengerjakan proyek ini',
+      }, inst.list.map((i) => h('option', { value: i, selected: i === s.instanceId || null }, label(i))));
+      sel.addEventListener('change', async () => {
+        const target = sel.value;
+        sel.disabled = true;
+        try {
+          const r = await api(`/api/studio/sessions/${id}/engine`, { instanceId: target });
+          apply(r.session, true);
+          notice(`Mesin diganti ke ${label(target)}. Kirim "lanjutkan" untuk meneruskan.`, 'ok');
+        } catch (e) {
+          notice(e.message, 'err');
+          sel.value = s.instanceId;
+          sel.disabled = false;
+        }
+      });
+      return sel;
+    }
+
     function paintHead() {
       const k = skillOf(s.skill);
       const running = s.status === 'running';
@@ -1165,6 +1191,7 @@ function hubApp() {
             h('span', { class: 'muted small' }, `${k.label} · ${s.provider && s.provider !== 'langganan' ? `via ${s.provider}` : `akun ${s.instanceId}`} · dibuat ${fmtDate(new Date(s.createdAt).toISOString())}${s.costUsd ? ` · $${s.costUsd.toFixed(2)}` : ''}`)),
           sessionBadge(s)),
         h('div', { class: 'actions' },
+          engineSelect(running),
           finalAction(running),
           running
             ? h('button', { class: 'small danger', onclick: stop }, '■ Hentikan')

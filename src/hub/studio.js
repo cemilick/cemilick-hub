@@ -3,7 +3,7 @@
 // yang berjalan di folder proyek FBPRO di server, dengan riwayat chat tersimpan di disk.
 import { spawn as nodeSpawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { extname, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { startToolProxy } from './toolProxy.js';
@@ -302,13 +302,18 @@ export function createStudio(opts) {
     return readSkills(root);
   }
 
+  /**
+   * Pilihan "mesin" proyek: akun langganan Claude (~/claude-instances) dan/atau gateway (satu akun virtual).
+   * Default: STUDIO_INSTANCE bila ada di daftar, lain gateway (bila diisi), lain akun pertama.
+   */
   function instances() {
-    const list = instancesFn();
-    // mode gateway tanpa akun langganan: satu "akun" virtual
-    if (gateway && !list.length) return { list: [GATEWAY_ID], default: GATEWAY_ID };
+    const real = instancesFn();
+    const list = gateway ? [GATEWAY_ID, ...real] : real;
     const def = opts.instance && list.includes(opts.instance) ? opts.instance : list[0] || '';
     return { list, default: def };
   }
+  /** Sesi ini dijalankan lewat gateway? (sesi berakun langganan selalu memakai Claude asli) */
+  const viaGateway = (s) => Boolean(gateway) && s.instanceId === GATEWAY_ID;
 
   /** Info provider untuk UI; API key TIDAK pernah dikirim. */
   function provider() {
@@ -320,17 +325,15 @@ export function createStudio(opts) {
 
   /** Folder config Claude Code untuk sesi ini. Sesi lama tetap memakai folder akunnya agar --resume menemukan transkripnya. */
   function configDirFor(s) {
-    const dir = s.instanceId === GATEWAY_ID ? null : instanceDirFn(s.instanceId);
-    if (dir) return dir;
-    if (gateway) {
-      mkdirSync(gatewayDir, { recursive: true });
-      return gatewayDir;
-    }
-    return null;
+    if (s.instanceId !== GATEWAY_ID) return instanceDirFn(s.instanceId);
+    if (!gateway) return null;
+    mkdirSync(gatewayDir, { recursive: true });
+    return gatewayDir;
   }
+  const dirForInstance = (instanceId) => configDirFor({ instanceId });
 
-  function envFor() {
-    if (!gateway) return { ...process.env };
+  function envFor(s) {
+    if (!viaGateway(s)) return { ...process.env };
     // mode xml: Claude Code hanya kenal proxy lokal + token lokal; kunci gateway asli tidak masuk ke proses Claude
     if (proxy) return gatewayEnv(process.env, { ...gateway, baseUrl: proxy.url(), apiKey: proxy.token }, opts.model);
     return gatewayEnv(process.env, gateway, opts.model);
@@ -432,7 +435,7 @@ export function createStudio(opts) {
     if (!configDir) throw new StudioError(409, `Instance Claude '${s.instanceId}' tidak ditemukan di server`);
     if (!existsSync(join(root, '.claude', 'skills', s.skill))) throw new StudioError(409, `Skill '${s.skill}' tidak ada di ${root}`);
     if (!opts.spawn) ensureWorkspaceTrusted(configDir, root);
-    if (proxy && !proxy.url()) throw new StudioError(503, 'Proxy gateway belum siap, coba lagi sebentar');
+    if (viaGateway(s) && proxy && !proxy.url()) throw new StudioError(503, 'Proxy gateway belum siap, coba lagi sebentar');
 
     const args = [
       '-p',
@@ -444,14 +447,14 @@ export function createStudio(opts) {
       '--append-system-prompt', SYSTEM_PROMPT,
       ...(s.started ? ['--resume', s.id] : ['--session-id', s.id]),
       // mode gateway: model diatur lewat ANTHROPIC_MODEL (alias tidak boleh lolos ke gateway)
-      ...(opts.model && !gateway ? ['--model', opts.model] : []),
+      ...(opts.model && !gateway ? ['--model', opts.model] : []), // STUDIO_MODEL = ID model gateway; akun langganan memakai default Claude Code
     ];
     const child = spawn(claudeBin, args, {
       cwd: root,
       detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'],
       env: {
-        ...envFor(),
+        ...envFor(s),
         CLAUDE_CONFIG_DIR: configDir,
         BASH_DEFAULT_TIMEOUT_MS: '600000',
         BASH_MAX_TIMEOUT_MS: '1800000',
@@ -462,7 +465,7 @@ export function createStudio(opts) {
     s.status = 'running';
     s.error = null;
     s.runStartedAt = Date.now();
-    s.provider = gateway ? provider().host : 'langganan';
+    s.provider = viaGateway(s) ? provider().host : 'langganan';
     saveNow(s);
 
     const startedAt = Date.now();
@@ -576,7 +579,7 @@ export function createStudio(opts) {
       }
       if (error) pushMsg(s, { role: 'system', text: `⚠️ ${error}`, error: true });
       // gateway yang membuang tool: Claude hanya menjawab teks tanpa menjalankan apa pun
-      if (gateway && !error && !ctl.stopped && toolCalls === 0 && !s.toolWarned) {
+      if (viaGateway(s) && !error && !ctl.stopped && toolCalls === 0 && !s.toolWarned) {
         const noTools = initTools && !initTools.includes('Bash') ? ' Claude Code tidak memuat tool Bash.' : '';
         pushMsg(s, {
           role: 'system',
@@ -652,6 +655,51 @@ export function createStudio(opts) {
     const text2 = msg || 'Ini audionya. Lanjutkan.';
     pushMsg(s, { role: 'user', text: text2, attachments: files });
     run(s, buildPrompt(s, text2, files));
+    return view(s);
+  }
+
+  /** Cari transkrip Claude Code sesi ini (projects/<cwd>/<id>.jsonl + folder subagent) di sebuah folder config. */
+  function transcriptOf(configDir, id) {
+    const base = join(configDir, 'projects');
+    if (!existsSync(base)) return null;
+    for (const d of readdirSync(base)) {
+      if (existsSync(join(base, d, `${id}.jsonl`))) return { project: d, file: join(base, d, `${id}.jsonl`), dir: join(base, d, id) };
+    }
+    return null;
+  }
+
+  /**
+   * Pindahkan proyek ke mesin lain (mis. dari gateway ke akun Claude asli) tanpa kehilangan riwayat:
+   * transkrip Claude Code disalin ke folder config tujuan agar --resume tetap melanjutkan percakapan.
+   */
+  function switchEngine(id, instanceId) {
+    const s = getOr404(id);
+    if (running.has(id)) throw new StudioError(409, 'Claude masih bekerja. Hentikan dulu atau tunggu selesai.');
+    if (!instances().list.includes(instanceId)) throw new StudioError(400, `Mesin '${instanceId}' tidak tersedia di server`);
+    if (s.instanceId === instanceId) return view(s);
+    const from = configDirFor(s);
+    const to = dirForInstance(instanceId);
+    if (!to) throw new StudioError(409, `Folder akun '${instanceId}' tidak ditemukan`);
+    let carried = !s.started;
+    const t = from && transcriptOf(from, id);
+    if (t) {
+      const dest = join(to, 'projects', t.project);
+      mkdirSync(dest, { recursive: true });
+      copyFileSync(t.file, join(dest, `${id}.jsonl`));
+      if (existsSync(t.dir)) cpSync(t.dir, join(dest, id), { recursive: true });
+      carried = true;
+    }
+    if (!carried) s.started = false; // transkrip tidak ada: mulai sesi Claude baru, file proyek tetap
+    if (!opts.spawn) ensureWorkspaceTrusted(to, root);
+    const label = (i) => (i === GATEWAY_ID ? `gateway ${provider().host || ''}`.trim() : `akun Claude ${i}`);
+    pushMsg(s, {
+      role: 'system',
+      text: `🔁 Mesin proyek diganti: ${label(s.instanceId)} → ${label(instanceId)}. ${carried ? 'Riwayat percakapan ikut dipindah.' : 'Riwayat percakapan lama tidak ditemukan; Claude mulai dari file proyek yang ada.'} Kirim "lanjutkan" untuk meneruskan.`,
+    });
+    s.instanceId = instanceId;
+    s.provider = viaGateway(s) ? provider().host : 'langganan';
+    s.toolWarned = false;
+    saveNow(s);
     return view(s);
   }
 
@@ -743,6 +791,7 @@ export function createStudio(opts) {
     create,
     send,
     stop,
+    switchEngine,
     remove,
     saveUpload,
     resolveFile,

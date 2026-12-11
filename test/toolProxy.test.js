@@ -240,3 +240,30 @@ test('parseToolText: <function_calls> tanpa <invoke name> -> tool ditebak dari p
   assert.equal(needsToolRetry('<function_calls>\n<parameter name="zzz">?</parameter>\n</function_calls>', BASH), 'broken');
   assert.equal(needsToolRetry('<function_calls>\n<parameter name="command">ls</parameter>\n</function_calls>', BASH), null);
 });
+
+test('proxy: balasan gateway kosong -> diminta ulang', async () => {
+  const { needsToolRetry } = await import('../src/hub/toolProxy.js');
+  assert.equal(needsToolRetry('', TOOLS), 'empty');
+  const seen = [];
+  const gw = createServer((req, res) => {
+    let b = '';
+    req.on('data', (d) => { b += d; });
+    req.on('end', () => {
+      seen.push(JSON.parse(b));
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(sseOf(seen.length === 1 ? '' : '<function_calls>\n<invoke name="Bash">\n<parameter name="command">ls</parameter>\n</invoke>\n'));
+    });
+  });
+  await new Promise((r) => gw.listen(0, '127.0.0.1', r));
+  const proxy = startToolProxy({ baseUrl: `http://127.0.0.1:${gw.address().port}`, apiKey: 'k' });
+  const url = await proxy.ready;
+  const j = await (await fetch(`${url}/v1/messages`, {
+    method: 'POST', headers: { 'x-api-key': proxy.token },
+    body: JSON.stringify({ model: 'm', max_tokens: 10, tools: TOOLS, messages: [{ role: 'user', content: 'revisi' }] }),
+  })).json();
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].messages.at(-2).content, '(kosong)');
+  assert.equal(j.stop_reason, 'tool_use');
+  await proxy.close();
+  gw.close();
+});

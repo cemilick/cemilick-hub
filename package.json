@@ -19,7 +19,8 @@
     "google:login": "node --env-file=.env scripts/google-login.js",
     "drive:test": "node --env-file=.env scripts/drive-check.js",
     "gpu:check": "node scripts/gpu-check.js",
-    "studio:check": "node --env-file-if-exists=.env scripts/studio-check.js"
+    "studio:check": "node --env-file-if-exists=.env scripts/studio-check.js",
+    "studio:probe": "node --env-file-if-exists=.env scripts/studio-probe.js"
   },
   "dependencies": {
     "@fontsource/poppins": "5.1.0",

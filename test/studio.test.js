@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
@@ -265,9 +265,20 @@ test('gateway: env ANTHROPIC_*, kunci tidak bocor ke UI, sesi lama tetap di fold
 
   studio.send(old.id, { text: 'lanjut' });
   await until(() => !studio.isRunning(old.id));
-  const c = calls[0];
-  assert.ok(c.args.includes('--resume'), 'sesi lama dilanjutkan, bukan dibuat ulang');
-  assert.equal(c.opts.env.CLAUDE_CONFIG_DIR, join(root, 'akun-a'), 'transkrip lama dicari di folder akun yang sama');
+  const o = calls[0];
+  assert.ok(o.args.includes('--resume'), 'sesi lama dilanjutkan, bukan dibuat ulang');
+  assert.equal(o.opts.env.CLAUDE_CONFIG_DIR, join(root, 'akun-a'), 'transkrip lama dicari di folder akun yang sama');
+  assert.equal(o.opts.env.ANTHROPIC_BASE_URL, undefined, 'proyek berakun langganan tetap memakai Claude asli');
+  assert.equal(studio.get(old.id).provider, 'langganan');
+
+  // proyek baru: default gateway (akun virtual pertama di daftar)
+  assert.deepEqual(studio.instances(), { list: ['gateway', 'akun-a', 'akun-b'], default: 'gateway' });
+  process.env.ANTHROPIC_AUTH_TOKEN = 'oauth-lama';
+  const neu = studio.create({ skill: 'explain-video', idea: 'Proyek baru' });
+  await until(() => !studio.isRunning(neu.id));
+  delete process.env.ANTHROPIC_AUTH_TOKEN;
+  const c = calls[1];
+  assert.equal(c.opts.env.CLAUDE_CONFIG_DIR, join(root, '.hub-studio', 'claude-config'));
   assert.equal(c.opts.env.ANTHROPIC_BASE_URL, 'https://gw.example');
   assert.equal(c.opts.env.ANTHROPIC_API_KEY, 'cr-live-RAHASIA');
   assert.equal(c.opts.env.ANTHROPIC_DEFAULT_HAIKU_MODEL, 'claude-haiku-x');
@@ -278,12 +289,50 @@ test('gateway: env ANTHROPIC_*, kunci tidak bocor ke UI, sesi lama tetap di fold
   assert.equal(c.opts.env.ANTHROPIC_DEFAULT_OPUS_MODEL, 'claude-sonnet-x');
   assert.equal(c.opts.env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS, '1', 'header beta dimatikan agar tool tidak dibuang gateway');
   // balasan tanpa tool apa pun di mode gateway -> catatan diagnosa sekali
-  assert.match(studio.get(old.id).messages.at(-1).text, /tidak menjalankan tool apa pun.*studio:check/);
+  assert.match(studio.get(neu.id).messages.at(-1).text, /tidak menjalankan tool apa pun.*studio:check/);
+  assert.doesNotMatch(studio.get(old.id).messages.at(-1).text, /tidak menjalankan tool/, 'catatan gateway tidak untuk Claude asli');
 
-  const ui = JSON.stringify([studio.get(old.id), studio.list(), studio.provider(), studio.instances()]);
+  const ui = JSON.stringify([studio.get(neu.id), studio.list(), studio.provider(), studio.instances()]);
   assert.ok(!ui.includes('RAHASIA'), 'API key tidak boleh terkirim ke browser');
   assert.deepEqual(studio.provider(), { mode: 'gateway', host: 'gw.example', model: 'claude-sonnet-x', tools: 'native' });
-  assert.equal(studio.get(old.id).provider, 'gw.example');
+  assert.equal(studio.get(neu.id).provider, 'gw.example');
+});
+
+test('pindah mesin: gateway -> akun Claude asli, transkrip ikut disalin agar --resume tetap jalan', async () => {
+  const root = project();
+  const ok = () => ({ lines: [{ type: 'system', subtype: 'init' }, { type: 'result', subtype: 'success', result: 'ok' }] });
+  const { studio, calls } = studioWith(root, ok, { gateway: { baseUrl: 'https://gw.example', apiKey: 'k', tools: 'native' }, model: 'm-gw' });
+  const s = studio.create({ skill: 'explain-video', idea: 'Macet di gateway' });
+  await until(() => !studio.isRunning(s.id));
+  // transkrip Claude Code palsu di folder config gateway
+  const proj = join(root, '.hub-studio', 'claude-config', 'projects', 'E--proj');
+  mkdirSync(join(proj, s.id), { recursive: true });
+  writeFileSync(join(proj, `${s.id}.jsonl`), '{"riwayat":1}');
+  writeFileSync(join(proj, s.id, 'agent.jsonl'), '{}');
+
+  assert.throws(() => studio.switchEngine(s.id, 'akun-zzz'), /tidak tersedia/);
+  const v = studio.switchEngine(s.id, 'akun-a');
+  assert.equal(v.instanceId, 'akun-a');
+  assert.equal(v.provider, 'langganan');
+  assert.match(v.messages.at(-1).text, /Mesin proyek diganti.*akun Claude akun-a.*Riwayat percakapan ikut dipindah/);
+  assert.equal(readFileSync(join(root, 'akun-a', 'projects', 'E--proj', `${s.id}.jsonl`), 'utf8'), '{"riwayat":1}');
+  assert.ok(existsSync(join(root, 'akun-a', 'projects', 'E--proj', s.id, 'agent.jsonl')));
+
+  studio.send(s.id, { text: 'lanjutkan' });
+  await until(() => !studio.isRunning(s.id));
+  const c = calls.at(-1);
+  assert.ok(c.args.includes('--resume'));
+  assert.equal(c.opts.env.CLAUDE_CONFIG_DIR, join(root, 'akun-a'));
+  assert.equal(c.opts.env.ANTHROPIC_BASE_URL, undefined, 'Claude asli: tanpa gateway');
+  assert.ok(!c.args.includes('--model'), 'ID model gateway tidak dipakai untuk Claude asli');
+
+  // transkrip tidak ada -> mulai sesi Claude baru (--session-id), file proyek tetap
+  rmSync(join(root, 'akun-a', 'projects'), { recursive: true, force: true });
+  const v2 = studio.switchEngine(s.id, 'akun-b');
+  assert.match(v2.messages.at(-1).text, /tidak ditemukan/);
+  studio.send(s.id, { text: 'lanjutkan' });
+  await until(() => !studio.isRunning(s.id));
+  assert.ok(calls.at(-1).args.includes('--session-id'));
 });
 
 test('gateway tanpa akun langganan: proyek baru memakai folder config sendiri', async () => {

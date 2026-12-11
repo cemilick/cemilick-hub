@@ -209,7 +209,9 @@ export function needsToolRetry(text, tools, { midTask = false } = {}) {
   if (SHELL_FENCE_RE.test(text)) return 'code';
   // hanya jawaban pendek (bukan laporan panjang / pertanyaan ke user)
   const t = text.trim();
-  if (!t || t.length > 600 || /\?\s*$/.test(t)) return null;
+  // balasan kosong (gateway memotong / model diam): tidak ada yang bisa ditampilkan atau dijalankan
+  if (!t) return 'empty';
+  if (t.length > 600 || /\?\s*$/.test(t)) return null;
   const lastPara = t.split(/\n\s*\n/).at(-1);
   const lastSentence = lastPara.split(/(?<=[.!…])\s+/).at(-1);
   if (TO_USER_RE.test(lastSentence)) return null;
@@ -225,6 +227,7 @@ export function isMidTask(messages) {
   return last?.role === 'user' && Array.isArray(last.content) && last.content.some((c) => c?.type === 'tool_result');
 }
 export const RETRY_PROMPT = 'Perintah di atas TIDAK dijalankan karena ditulis sebagai blok kode markdown. Jangan menulis hasilnya sendiri. Tulis ulang sekarang HANYA sebagai blok <function_calls> dengan <invoke name="Bash"> (atau tool lain yang sesuai), lalu berhenti.';
+export const EMPTY_PROMPT = 'Balasanmu barusan kosong. Kerjakan permintaan terakhir user sekarang: bila perlu membaca/menjalankan sesuatu tulis blok <function_calls>, bila tidak tulis jawabanmu.';
 export const BROKEN_PROMPT = 'Tool call di atas TIDAK dijalankan karena formatnya rusak: setiap pemanggilan wajib berbentuk <invoke name="NamaTool"> ... </invoke> di dalam <function_calls>, dengan <parameter name="..."> di dalamnya. Tulis ulang sekarang dengan format yang benar, lalu berhenti.';
 export const STALLED_PROMPT = 'Kamu berhenti di tengah tugas tanpa memanggil tool, jadi tidak ada yang berjalan. Bila masih ada langkah, LANJUTKAN sekarang dengan blok <function_calls> (tanpa mengulang pengumuman). Bila tugas memang sudah selesai atau kamu perlu jawaban user, tulis laporan/pertanyaan akhirnya dengan jelas.';
 export const INTENT_PROMPT = 'Kamu menulis akan melakukan sesuatu, tetapi TIDAK memanggil tool apa pun, jadi tidak ada yang dijalankan. Lakukan sekarang: tulis blok <function_calls> untuk langkah tersebut (mis. Read/Glob/Bash/Skill), lalu berhenti dan tunggu <function_results>. Jangan mengulang pengumuman.';
@@ -403,11 +406,12 @@ export function startToolProxy({ baseUrl, apiKey, log = () => { }, fetchImpl = f
             intent: 'model mengumumkan tindakan tanpa memanggil tool; minta ulang dalam format <function_calls>',
             stalled: 'model berhenti di tengah tugas tanpa memanggil tool; minta lanjut',
             broken: 'format <function_calls> rusak (tanpa <invoke name>); minta tulis ulang',
+            empty: 'balasan gateway kosong; minta ulang',
           }[why] + ` (percobaan ${attempt})`);
-          const prompt = { code: RETRY_PROMPT, intent: INTENT_PROMPT, stalled: STALLED_PROMPT, broken: BROKEN_PROMPT }[why];
+          const prompt = { code: RETRY_PROMPT, intent: INTENT_PROMPT, stalled: STALLED_PROMPT, broken: BROKEN_PROMPT, empty: EMPTY_PROMPT }[why];
           const retry = await call({
             ...body,
-            messages: [...body.messages, { role: 'assistant', content: up.text }, { role: 'user', content: `${prompt}\n\n${toolReminder(tools)}` }],
+            messages: [...body.messages, { role: 'assistant', content: up.text.trim() || '(kosong)' }, { role: 'user', content: `${prompt}\n\n${toolReminder(tools)}` }],
           });
           const usage = {
             input_tokens: (up.usage.input_tokens || 0) + (retry.usage.input_tokens || 0),
@@ -422,7 +426,7 @@ export function startToolProxy({ baseUrl, apiKey, log = () => { }, fetchImpl = f
             up = retry;
             break;
           }
-          if (why === 'stalled' && retry.text.trim()) {
+          if ((why === 'stalled' || why === 'empty') && retry.text.trim()) {
             // pakai jawaban terbaru; bila itu laporan akhir/pertanyaan ke user, why menjadi null dan berhenti
             retry.usage = usage;
             up = retry;
