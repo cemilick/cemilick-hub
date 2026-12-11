@@ -183,6 +183,15 @@ async function identityTests(model) {
     console.log(`    ${pass ? '✅' : '❌'} ${label}: kode ${f.code ? '✓' : '✗'}, inggris ${f.english ? '✓' : '✗'} ${r.error ? `(${r.error})` : `"${short(r.text, 60)}"`}`);
     rows.push({ test: label, pass });
   }
+  // perbaikan proxy Studio: system prompt disalin ke pesan user pertama
+  {
+    const { body } = upstreamBody({ model, max_tokens: 80, system: [{ type: 'text', text: 'You are Claude Code.' }, { type: 'text', text: RULE }], messages: q });
+    const r = await ask(model, { system: body.system, messages: body.messages, maxTokens: 80 });
+    const f = follows(r.text);
+    const pass = !r.error && f.code && f.english;
+    console.log(`    ${pass ? '✅' : '❌'} lewat proxy Studio (system disalin ke pesan user): kode ${f.code ? '✓' : '✗'}, inggris ${f.english ? '✓' : '✗'} ${r.error ? `(${r.error})` : `"${short(r.text, 60)}"`}`);
+    rows.push({ test: 'proxy', pass });
+  }
   if (!res['system (string)'] && res['kontrol: aturan di pesan user']) {
     console.log('    → model MAMPU mengikuti aturan, tetapi system prompt tidak sampai/diabaikan gateway.');
   }
@@ -192,8 +201,9 @@ async function identityTests(model) {
   console.log(`    · model di respons: ${who.model || '(tidak ada)'}${who.model && who.model !== model ? ' ⚠️ beda dari yang diminta' : ''}`);
   console.log(`    · pengakuan diri: ${who.error || `"${short(who.text, 120)}"`}`);
   const selfClaude = /claude|anthropic/i.test(who.text || '');
-  const selfOther = /deepseek|gpt|openai|qwen|gemini|llama|mistral|kimi|moonshot|glm|zhipu|grok/i.test(who.text || '');
-  if (selfOther) console.log('    ⚠️ mengaku model lain, bukan Claude');
+  // tidak mengaku Claude/Anthropic = persona gateway atau model lain (mis. "Lucif AI", DeepSeek)
+  const selfOther = Boolean(who.text) && !selfClaude;
+  if (selfOther) console.log('    ⚠️ tidak mengaku Claude/Anthropic: persona gateway atau model lain');
 
   // tokenizer: teks tetap yang sama untuk semua model -> angka input_tokens bisa dibandingkan antar model/penyedia
   const fixed = 'Tokenizer probe: Sebuah rubah cokelat yang cepat melompati anjing yang malas. 1234567890 — ✓ ½ 東京 ﷽';
@@ -237,7 +247,9 @@ for (const { m, rows } of summary) {
   const parts = [];
   if (ctx.length) parts.push(`konteks ${ctx.filter((r) => r.pass).length}/${ctx.length} lulus${ctxMax ? ` (aman s/d ±${ctxMax}k)` : ' (gagal di semua ukuran)'}`);
   if (sys.length) parts.push(`system prompt ${sys.filter((r) => r.pass).length}/${sys.length}`);
-  if (id) parts.push(id.note.dsml || id.note.selfOther ? 'identitas ⚠️ bukan Claude asli' : 'identitas tidak mencurigakan');
+  const px = rows.find((r) => r.test === 'proxy');
+  if (px) parts.push(`lewat proxy ${px.pass ? '✅' : '❌'}`);
+  if (id) parts.push(id.note.dsml || id.note.selfOther ? 'identitas ⚠️ tidak mengaku Claude' : 'identitas tidak mencurigakan');
   console.log(`  ${m}: ${parts.join(' · ')}`);
 }
 console.log('\nArti: Studio butuh konteks aman ≥48k (kode engine + hasil tool + review) dan system prompt yang dipatuhi.');

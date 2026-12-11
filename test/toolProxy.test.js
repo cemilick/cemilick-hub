@@ -267,3 +267,15 @@ test('proxy: balasan gateway kosong -> diminta ulang', async () => {
   await proxy.close();
   gw.close();
 });
+
+test('upstreamBody: system prompt disalin ke pesan user pertama (gateway membuang field system)', () => {
+  const { body } = upstreamBody({
+    model: 'm', system: [{ type: 'text', text: 'You are Claude Code.' }, { type: 'text', text: 'ATURAN-STUDIO-77' }], tools: TOOLS,
+    messages: [{ role: 'user', content: 'halo' }, { role: 'assistant', content: 'hai' }, { role: 'user', content: 'lanjut' }],
+  });
+  const first = JSON.stringify(body.messages[0].content);
+  assert.match(first, /<system_instructions>[\s\S]*ATURAN-STUDIO-77[\s\S]*<\/system_instructions>/);
+  assert.match(first, /halo/, 'isi pesan user asli tetap ada sesudahnya');
+  assert.doesNotMatch(JSON.stringify(body.messages.at(-1).content), /ATURAN-STUDIO-77/, 'tidak diulang di tiap pesan');
+  assert.match(body.system, /ATURAN-STUDIO-77/, 'field system tetap dikirim untuk gateway yang mematuhinya');
+});
