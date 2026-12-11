@@ -274,7 +274,9 @@ test('upstreamBody: system prompt disalin ke pesan user pertama (gateway membuan
     messages: [{ role: 'user', content: 'halo' }, { role: 'assistant', content: 'hai' }, { role: 'user', content: 'lanjut' }],
   });
   const first = JSON.stringify(body.messages[0].content);
-  assert.match(first, /<system_instructions>[\s\S]*ATURAN-STUDIO-77[\s\S]*<\/system_instructions>/);
+  assert.equal(typeof body.messages[0].content, 'string', 'blok teks digabung jadi satu string');
+  assert.match(first, /Panduan kerja[\s\S]*ATURAN-STUDIO-77[\s\S]*---[\s\S]*halo/);
+  assert.doesNotMatch(first, /system_instructions|di atas persona/);
   assert.match(first, /halo/, 'isi pesan user asli tetap ada sesudahnya');
   assert.doesNotMatch(JSON.stringify(body.messages.at(-1).content), /ATURAN-STUDIO-77/, 'tidak diulang di tiap pesan');
   assert.match(body.system, /ATURAN-STUDIO-77/, 'field system tetap dikirim untuk gateway yang mematuhinya');

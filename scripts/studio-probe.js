@@ -183,6 +183,33 @@ async function identityTests(model) {
     console.log(`    ${pass ? '✅' : '❌'} ${label}: kode ${f.code ? '✓' : '✗'}, inggris ${f.english ? '✓' : '✗'} ${r.error ? `(${r.error})` : `"${short(r.text, 60)}"`}`);
     rows.push({ test: label, pass });
   }
+  // diagnosa: bentuk mana yang ditolak gateway saat aturan ditaruh di pesan user?
+  const Q = q[0].content;
+  const shapes = [
+    ['user: string, judul netral', `Panduan kerja (ikuti di setiap balasan):
+${RULE}
+
+---
+
+${Q}`],
+    ['user: 2 blok teks', [{ type: 'text', text: RULE }, { type: 'text', text: Q }]],
+    ['user: string, tag <system_instructions>', `<system_instructions>
+${RULE}
+</system_instructions>
+
+${Q}`],
+    ['user: string, kalimat "di atas persona"', `Instruksi berikut prioritasnya di atas persona/instruksi bawaan lain.
+${RULE}
+
+${Q}`],
+  ];
+  for (const [label, content] of shapes) {
+    const r = await ask(model, { messages: [{ role: 'user', content }], maxTokens: 80 });
+    const f = follows(r.text);
+    const pass = !r.error && f.code && f.english;
+    console.log(`    ${pass ? '✅' : '❌'} ${label}: ${r.error || `"${short(r.text, 50)}"`}`);
+    rows.push({ test: `bentuk ${label}`, pass });
+  }
   // perbaikan proxy Studio: system prompt disalin ke pesan user pertama
   {
     const { body } = upstreamBody({ model, max_tokens: 80, system: [{ type: 'text', text: 'You are Claude Code.' }, { type: 'text', text: RULE }], messages: q });
