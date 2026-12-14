@@ -248,108 +248,151 @@ test('render final: slug, flag hub/preview, markFinal tersimpan', async () => {
   assert.equal(studio.get(rr.id).final.hub, false);
 });
 
-test('gateway: env ANTHROPIC_*, kunci tidak bocor ke UI, sesi lama tetap di folder akunnya', async () => {
+const OC = { opencode: { enabled: true, bin: 'opencode', model: 'opencode/big-pickle', listModels: async () => ['opencode/big-pickle', 'anthropic/claude-x', 'openai/gpt-y'] } };
+const ocText = (text, sid = 'ses_1') => ({ type: 'text', sessionID: sid, part: { type: 'text', text } });
+const ocTool = (tool, input, extra = {}, sid = 'ses_1') => ({ type: 'tool_use', sessionID: sid, part: { type: 'tool', tool, state: { status: 'completed', input, ...extra } } });
+
+test('opencode: mesin utama, event JSON, --session dilanjutkan, aturan Studio lewat config', async () => {
   const root = project();
-  const ok = () => ({ lines: [{ type: 'system', subtype: 'init' }, { type: 'result', subtype: 'success', result: 'ok' }] });
-  // 1) proyek lama dibuat saat masih memakai langganan
-  const before = studioWith(root, ok).studio;
-  const old = before.create({ skill: 'explain-video', idea: 'Proyek lama' });
-  await until(() => !before.isRunning(old.id));
+  mkdirSync(join(root, '.claude', 'agents'), { recursive: true });
+  writeFileSync(join(root, '.claude', 'agents', 'horror-producer.md'), '---\nname: horror-producer\ndescription: Babak 2 horor\ntools: Read, Edit, Bash\nmodel: sonnet\n---\n\nKamu produser.\n');
+  const { studio, calls, finished } = studioWith(root, (n) => ({
+    lines: n === 1
+      ? [
+        { type: 'step_start', sessionID: 'ses_1', part: { type: 'step-start' } },
+        ocText('Membaca skill.'),
+        ocTool('shell', { command: 'ls', description: 'Cek folder' }, { status: 'error', error: 'exit 2' }),
+        ocTool('read', { filePath: join(root, 'topics', 'a.json') }),
+        { type: 'step_finish', sessionID: 'ses_1', part: { type: 'step-finish', cost: 0.01 } },
+        ocText('Preview di `contents/demo/video/demo-preview.mp4`.'),
+      ]
+      : n === 2 ? [ocText('Revisi selesai.')]
+        : [{ type: 'error', sessionID: 'ses_1', error: { type: 'provider.no-route', message: 'Model unavailable: x' } }],
+    code: n === 3 ? 1 : 0,
+  }), OC);
 
-  // 2) Hub restart dengan gateway aktif
-  process.env.ANTHROPIC_AUTH_TOKEN = 'oauth-lama';
-  const gw = { baseUrl: 'https://gw.example', apiKey: 'cr-live-RAHASIA', smallModel: 'claude-haiku-x', tools: 'native' };
-  const { studio, calls } = studioWith(root, ok, { gateway: gw, model: 'claude-sonnet-x' });
-  delete process.env.ANTHROPIC_AUTH_TOKEN;
-  assert.equal(studio.get(old.id).messages.length, before.get(old.id).messages.length, 'riwayat lama termuat');
+  assert.deepEqual(studio.instances(), { list: ['opencode', 'akun-a', 'akun-b'], default: 'opencode' });
+  await studio.refreshModels();
+  assert.deepEqual(studio.provider(), { mode: 'opencode', model: 'opencode/big-pickle', models: ['opencode/big-pickle', 'anthropic/claude-x', 'openai/gpt-y'] });
+  // agen Claude disalin sebagai subagent opencode (frontmatter Claude dibuang)
+  const agent = readFileSync(join(root, '.opencode', 'agents', 'horror-producer.md'), 'utf8');
+  assert.match(agent, /mode: subagent/);
+  assert.match(agent, /description: "Babak 2 horor"/);
+  assert.doesNotMatch(agent, /tools:|model:/);
+  assert.match(agent, /Kamu produser\./);
 
-  studio.send(old.id, { text: 'lanjut' });
-  await until(() => !studio.isRunning(old.id));
-  const o = calls[0];
-  assert.ok(o.args.includes('--resume'), 'sesi lama dilanjutkan, bukan dibuat ulang');
-  assert.equal(o.opts.env.CLAUDE_CONFIG_DIR, join(root, 'akun-a'), 'transkrip lama dicari di folder akun yang sama');
-  assert.equal(o.opts.env.ANTHROPIC_BASE_URL, undefined, 'proyek berakun langganan tetap memakai Claude asli');
-  assert.equal(studio.get(old.id).provider, 'langganan');
+  const created = studio.create({ skill: 'explain-video', idea: 'Cara kerja tol' });
+  await until(() => !studio.isRunning(created.id));
+  const c = calls[0];
+  assert.equal(c.bin, 'opencode');
+  assert.deepEqual(c.args.slice(0, 4), ['run', '--format', 'json', '--auto']);
+  assert.ok(c.args.includes('--model') && c.args.includes('opencode/big-pickle'));
+  assert.ok(!c.args.includes('--session'));
+  const cfg = JSON.parse(c.opts.env.OPENCODE_CONFIG_CONTENT);
+  assert.equal(cfg.permission.question, 'deny');
+  const rules = readFileSync(cfg.instructions[0], 'utf8');
+  assert.match(rules, /Render final SELALU HD/);
+  assert.match(rules, /subagent/);
+  assert.match(c.prompt, /skill `explain-video`/);
 
-  // proyek baru: default gateway (akun virtual pertama di daftar)
-  assert.deepEqual(studio.instances(), { list: ['gateway', 'akun-a', 'akun-b'], default: 'gateway' });
-  process.env.ANTHROPIC_AUTH_TOKEN = 'oauth-lama';
-  const neu = studio.create({ skill: 'explain-video', idea: 'Proyek baru' });
-  await until(() => !studio.isRunning(neu.id));
-  delete process.env.ANTHROPIC_AUTH_TOKEN;
-  const c = calls[1];
-  assert.equal(c.opts.env.CLAUDE_CONFIG_DIR, join(root, '.hub-studio', 'claude-config'));
-  assert.equal(c.opts.env.ANTHROPIC_BASE_URL, 'https://gw.example');
-  assert.equal(c.opts.env.ANTHROPIC_API_KEY, 'cr-live-RAHASIA');
-  assert.equal(c.opts.env.ANTHROPIC_DEFAULT_HAIKU_MODEL, 'claude-haiku-x');
-  assert.equal(c.opts.env.ANTHROPIC_AUTH_TOKEN, undefined);
-  assert.ok(!c.args.includes('--model'), 'mode gateway: model lewat env, bukan alias --model');
-  assert.equal(c.opts.env.ANTHROPIC_MODEL, 'claude-sonnet-x');
-  assert.equal(c.opts.env.ANTHROPIC_DEFAULT_SONNET_MODEL, 'claude-sonnet-x', 'agent skill "model: sonnet" diarahkan ke ID gateway');
-  assert.equal(c.opts.env.ANTHROPIC_DEFAULT_OPUS_MODEL, 'claude-sonnet-x');
-  assert.equal(c.opts.env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS, '1', 'header beta dimatikan agar tool tidak dibuang gateway');
-  // balasan tanpa tool apa pun di mode gateway -> catatan diagnosa sekali
-  assert.match(studio.get(neu.id).messages.at(-1).text, /tidak menjalankan tool apa pun.*studio:check/);
-  assert.doesNotMatch(studio.get(old.id).messages.at(-1).text, /tidak menjalankan tool/, 'catatan gateway tidak untuk Claude asli');
+  let s = studio.get(created.id);
+  assert.equal(s.status, 'idle');
+  assert.equal(s.provider, 'opencode');
+  assert.deepEqual(s.messages.map((m) => m.role), ['user', 'assistant', 'tool', 'tool', 'assistant']);
+  assert.equal(s.messages[2].text, 'Menjalankan: Cek folder');
+  assert.equal(s.messages[2].error, 'exit 2');
+  assert.equal(s.messages[3].text, 'Membaca topics/a.json');
+  assert.equal(s.costUsd, 0.01);
+  assert.deepEqual(finished[0].newFiles, ['contents/demo/video/demo-preview.mp4']);
 
-  const ui = JSON.stringify([studio.get(neu.id), studio.list(), studio.provider(), studio.instances()]);
-  assert.ok(!ui.includes('RAHASIA'), 'API key tidak boleh terkirim ke browser');
-  assert.deepEqual(studio.provider(), { mode: 'gateway', host: 'gw.example', model: 'claude-sonnet-x', tools: 'native' });
-  assert.equal(studio.get(neu.id).provider, 'gw.example');
+  studio.send(created.id, { text: 'Pakai opsi 2' });
+  await until(() => !studio.isRunning(created.id));
+  const i = calls[1].args.indexOf('--session');
+  assert.equal(calls[1].args[i + 1], 'ses_1', 'percakapan opencode dilanjutkan');
+  assert.equal(calls[1].prompt, 'Pakai opsi 2');
+  // balasan tanpa tool -> catatan sekali
+  assert.match(studio.get(created.id).messages.at(-1).text, /tidak menjalankan tool apa pun/);
+
+  studio.send(created.id, { text: 'lagi' });
+  await until(() => !studio.isRunning(created.id));
+  s = studio.get(created.id);
+  assert.equal(s.status, 'error');
+  assert.match(s.messages.at(-1).text, /Model unavailable: x/);
 });
 
-test('pindah mesin: gateway -> akun Claude asli, transkrip ikut disalin agar --resume tetap jalan', async () => {
+test('pindah mesin: opencode <-> akun Claude memakai sesi baru + ringkasan; antar akun Claude transkrip disalin', async () => {
   const root = project();
-  const ok = () => ({ lines: [{ type: 'system', subtype: 'init' }, { type: 'result', subtype: 'success', result: 'ok' }] });
-  const { studio, calls } = studioWith(root, ok, { gateway: { baseUrl: 'https://gw.example', apiKey: 'k', tools: 'native' }, model: 'm-gw' });
-  const s = studio.create({ skill: 'explain-video', idea: 'Macet di gateway' });
+  const { studio, calls } = studioWith(root, (n, prompt) => (calls.at(-1).bin === 'opencode'
+    ? { lines: [ocText(n === 1 ? 'Naskah siap di `contents/demo/video/demo-preview.mp4`.' : 'oke', `ses_${n}`)] }
+    : { lines: [{ type: 'system', subtype: 'init' }, { type: 'result', subtype: 'success', result: 'ok' }] }), OC);
+  const s = studio.create({ skill: 'explain-video', idea: 'Macet di opencode' });
   await until(() => !studio.isRunning(s.id));
-  // transkrip Claude Code palsu di folder config gateway
-  const proj = join(root, '.hub-studio', 'claude-config', 'projects', 'E--proj');
-  mkdirSync(join(proj, s.id), { recursive: true });
-  writeFileSync(join(proj, `${s.id}.jsonl`), '{"riwayat":1}');
-  writeFileSync(join(proj, s.id, 'agent.jsonl'), '{}');
 
   assert.throws(() => studio.switchEngine(s.id, 'akun-zzz'), /tidak tersedia/);
-  const v = studio.switchEngine(s.id, 'akun-a');
+  let v = studio.switchEngine(s.id, 'akun-a');
   assert.equal(v.instanceId, 'akun-a');
   assert.equal(v.provider, 'langganan');
-  assert.match(v.messages.at(-1).text, /Mesin proyek diganti.*akun Claude akun-a.*Riwayat percakapan ikut dipindah/);
-  assert.equal(readFileSync(join(root, 'akun-a', 'projects', 'E--proj', `${s.id}.jsonl`), 'utf8'), '{"riwayat":1}');
-  assert.ok(existsSync(join(root, 'akun-a', 'projects', 'E--proj', s.id, 'agent.jsonl')));
+  assert.match(v.messages.at(-1).text, /opencode.*→ akun Claude akun-a.*ringkasan/);
 
   studio.send(s.id, { text: 'lanjutkan' });
   await until(() => !studio.isRunning(s.id));
-  const c = calls.at(-1);
-  assert.ok(c.args.includes('--resume'));
-  assert.equal(c.opts.env.CLAUDE_CONFIG_DIR, join(root, 'akun-a'));
-  assert.equal(c.opts.env.ANTHROPIC_BASE_URL, undefined, 'Claude asli: tanpa gateway');
-  assert.ok(!c.args.includes('--model'), 'ID model gateway tidak dipakai untuk Claude asli');
+  let c = calls.at(-1);
+  assert.equal(c.bin, 'claude');
+  const sid = c.args[c.args.indexOf('--session-id') + 1];
+  assert.notEqual(sid, s.id, 'sesi Claude baru, bukan transkrip lama');
+  assert.match(c.prompt, /skill `explain-video`/);
+  assert.match(c.prompt, /Riwayat chat sejauh ini[\s\S]*Naskah siap/);
+  assert.match(c.prompt, /contents\/demo\/video\/demo-preview\.mp4/);
+  assert.match(c.prompt, /Pesan terbaru user:\nlanjutkan$/);
+  assert.equal(c.prompt.match(/lanjutkan/g).length, 1, 'pesan terbaru tidak terulang di ringkasan');
 
-  // transkrip tidak ada -> mulai sesi Claude baru (--session-id), file proyek tetap
-  rmSync(join(root, 'akun-a', 'projects'), { recursive: true, force: true });
-  const v2 = studio.switchEngine(s.id, 'akun-b');
-  assert.match(v2.messages.at(-1).text, /tidak ditemukan/);
-  studio.send(s.id, { text: 'lanjutkan' });
+  studio.send(s.id, { text: 'revisi' });
   await until(() => !studio.isRunning(s.id));
-  assert.ok(calls.at(-1).args.includes('--session-id'));
+  c = calls.at(-1);
+  assert.equal(c.args[c.args.indexOf('--resume') + 1], sid);
+  assert.equal(c.prompt, 'revisi');
+
+  // antar akun Claude: transkrip disalin, --resume tetap jalan
+  const proj = join(root, 'akun-a', 'projects', 'E--proj');
+  mkdirSync(join(proj, sid), { recursive: true });
+  writeFileSync(join(proj, `${sid}.jsonl`), '{"riwayat":1}');
+  v = studio.switchEngine(s.id, 'akun-b');
+  assert.match(v.messages.at(-1).text, /Riwayat percakapan ikut dipindah/);
+  assert.equal(readFileSync(join(root, 'akun-b', 'projects', 'E--proj', `${sid}.jsonl`), 'utf8'), '{"riwayat":1}');
+  studio.send(s.id, { text: 'lanjut' });
+  await until(() => !studio.isRunning(s.id));
+  assert.equal(calls.at(-1).args[calls.at(-1).args.indexOf('--resume') + 1], sid);
+
+  // kembali ke opencode: sesi opencode baru (yang lama usang) + ringkasan
+  studio.switchEngine(s.id, 'opencode');
+  studio.send(s.id, { text: 'terusin' });
+  await until(() => !studio.isRunning(s.id));
+  c = calls.at(-1);
+  assert.equal(c.bin, 'opencode');
+  assert.ok(!c.args.includes('--session'));
+  assert.match(c.prompt, /Riwayat chat sejauh ini/);
 });
 
-test('gateway tanpa akun langganan: proyek baru memakai folder config sendiri', async () => {
+test('proyek gateway (claudespro) lama dipindah ke opencode saat Hub start; tanpa mesin: error jelas', async () => {
   const root = project();
-  const { studio, calls } = studioWith(root, () => ({ lines: [{ type: 'result', subtype: 'success', result: 'ok' }] }), {
-    gateway: { baseUrl: 'https://gw.example', apiKey: 'k' },
-    instances: () => [],
-    instanceDir: () => null,
-  });
-  await studio.ready();
-  const s = studio.create({ skill: 'explain-video', idea: 'Baru' });
-  await until(() => !studio.isRunning(s.id));
-  assert.equal(s.instanceId, 'gateway');
-  assert.equal(calls[0].opts.env.CLAUDE_CONFIG_DIR, join(root, '.hub-studio', 'claude-config'));
-  // tanpa gateway dan tanpa akun: error jelas
-  const none = studioWith(root, () => ({}), { instances: () => [], instanceDir: () => null }).studio;
-  assert.throws(() => none.create({ skill: 'explain-video', idea: 'x' }), /STUDIO_BASE_URL/);
+  const dataDir = join(root, '.hub-studio');
+  mkdirSync(dataDir, { recursive: true });
+  const id = '11111111-2222-4333-8444-555555555555';
+  writeFileSync(join(dataDir, `${id}.json`), JSON.stringify({
+    id, skill: 'explain-video', idea: 'Lama', title: 'Lama', instanceId: 'gateway', started: true, status: 'idle',
+    createdAt: 1, updatedAt: 1, messages: [{ id: 1, role: 'user', text: 'Lama' }, { id: 2, role: 'assistant', text: 'Naskah lama' }], files: [], seq: 2,
+  }));
+  const { studio, calls } = studioWith(root, () => ({ lines: [ocText('ok')] }), OC);
+  const v = studio.get(id);
+  assert.equal(v.instanceId, 'opencode');
+  assert.match(v.messages.at(-1).text, /claudespro sudah dihapus/);
+  studio.send(id, { text: 'lanjutkan' });
+  await until(() => !studio.isRunning(id));
+  assert.equal(calls[0].bin, 'opencode');
+  assert.match(calls[0].prompt, /Naskah lama/);
+
+  const none = studioWith(project(), () => ({}), { instances: () => [], instanceDir: () => null }).studio;
+  assert.throws(() => none.create({ skill: 'explain-video', idea: 'x' }), /Belum ada mesin AI/);
 });
 
 test('backup harian riwayat Studio: disalin sekali per hari, simpan N hari terakhir', async () => {
@@ -370,18 +413,36 @@ test('backup harian riwayat Studio: disalin sekali per hari, simpan N hari terak
   assert.ok(existsSync(join(data, 'a.json')), 'file asli tidak disentuh');
 });
 
-test('gateway mode xml: Claude Code lewat proxy lokal, kunci gateway tidak masuk ke proses Claude', async () => {
+test('opencode: model bisa dipilih per proyek dari room chat', async () => {
   const root = project();
-  const ok = () => ({ lines: [{ type: 'system', subtype: 'init' }, { type: 'result', subtype: 'success', result: 'ok' }] });
-  const gw = { baseUrl: 'https://gw.example', apiKey: 'cr-live-RAHASIA', tools: 'xml' };
-  const { studio, calls } = studioWith(root, ok, { gateway: gw, model: 'claude-sonnet-x' });
-  await studio.ready();
-  const s = studio.create({ skill: 'explain-video', idea: 'Lewat proxy' });
+  const { studio, calls } = studioWith(root, (n) => ({ lines: [ocText('ok', 'ses_9')] }), OC);
+  await studio.refreshModels();
+  const s = studio.create({ skill: 'explain-video', idea: 'Model' });
   await until(() => !studio.isRunning(s.id));
-  const env = calls[0].opts.env;
-  assert.match(env.ANTHROPIC_BASE_URL, /^http:\/\/127\.0\.0\.1:\d+$/);
-  assert.match(env.ANTHROPIC_API_KEY, /^local-/);
-  assert.ok(!JSON.stringify(env).includes('RAHASIA'), 'kunci asli hanya di proxy');
-  assert.equal(studio.provider().tools, 'xml');
-  studio.stopAll();
+  const modelArg = (c) => c.args[c.args.indexOf('--model') + 1];
+  assert.equal(modelArg(calls[0]), 'opencode/big-pickle', 'default server');
+  assert.equal(studio.get(s.id).model, 'opencode/big-pickle');
+
+  assert.throws(() => studio.setModel(s.id, 'tidak/ada'), /tidak tersedia/);
+  assert.throws(() => studio.setModel(s.id, 'bukan model'), /tidak tersedia/);
+  const v = studio.setModel(s.id, 'anthropic/claude-x');
+  assert.equal(v.model, 'anthropic/claude-x');
+  assert.match(v.messages.at(-1).text, /Model diganti: opencode\/big-pickle → anthropic\/claude-x/);
+
+  studio.send(s.id, { text: 'lanjut' });
+  await until(() => !studio.isRunning(s.id));
+  const c = calls.at(-1);
+  assert.equal(modelArg(c), 'anthropic/claude-x');
+  assert.equal(c.args[c.args.indexOf('--session') + 1], 'ses_9', 'percakapan tetap dilanjutkan');
+
+  // kembali ke default; tersimpan setelah Hub restart
+  studio.setModel(s.id, 'openai/gpt-y');
+  const again = studioWith(root, () => ({}), OC).studio;
+  assert.equal(again.get(s.id).model, 'openai/gpt-y');
+  assert.equal(studio.setModel(s.id, '').model, 'opencode/big-pickle');
+
+  // akun Claude: tidak ada pilihan model opencode
+  studio.switchEngine(s.id, 'akun-a');
+  assert.equal(studio.get(s.id).model, null);
+  assert.throws(() => studio.setModel(s.id, 'openai/gpt-y'), /hanya untuk mesin opencode/);
 });

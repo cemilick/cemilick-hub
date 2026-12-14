@@ -389,7 +389,7 @@ export function startHubServer(deps) {
       return serveFile(req, res, file, type, 'private, no-cache', extra);
     }
 
-    const m = /^\/api\/studio\/sessions\/([0-9a-f-]{36})(?:\/(message|stop|delete|upload|final|caption|engine))?$/.exec(path);
+    const m = /^\/api\/studio\/sessions\/([0-9a-f-]{36})(?:\/(message|stop|delete|upload|final|caption|engine|model))?$/.exec(path);
     if (!m) throw new HttpError(404, 'Tidak ditemukan');
     const [, id, action] = m;
     if (req.method === 'GET' && !action) return json(res, 200, { session: withJob(studio.get(id)) });
@@ -407,6 +407,11 @@ export function startHubServer(deps) {
       case 'engine': {
         const b = await body();
         return json(res, 200, { session: withJob(studio.switchEngine(id, String(b.instanceId || ''))) });
+      }
+      case 'model': {
+        const b = await body();
+        await studio.refreshModels();
+        return json(res, 200, { session: withJob(studio.setModel(id, b.model)) });
       }
       case 'stop':
         studio.stop(id);

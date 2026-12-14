@@ -2014,3 +2014,7 @@ button:disabled {
 .caption-actions {
   gap: 8px;
 }
+
+/* pilihan model opencode di header proyek: nama model bisa panjang */
+.model-select { max-width: 240px; text-overflow: ellipsis; }
+@media (max-width: 640px) { .model-select { max-width: 160px; } }

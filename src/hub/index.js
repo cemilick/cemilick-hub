@@ -7,6 +7,7 @@ import { startRenderWorker } from './renderer.js';
 import { startHubServer } from './server.js';
 import { driveConfigured } from './gdrive.js';
 import { createStudio } from './studio.js';
+import { opencodeAvailable } from './opencode.js';
 
 export const HUB_COMMANDS = [
   { command: 'token', description: 'Token login Render Hub hari ini' },
@@ -68,12 +69,17 @@ export function createHub(store) {
   });
 
   // Studio AI Agent: proyek video lewat skill Claude Code di folder FBPRO server.
+  const ocVersion = config.studio.opencode.enabled ? opencodeAvailable(config.studio.opencode.bin) : null;
+  if (config.studio.opencode.enabled) {
+    console.log(ocVersion ? `[studio] mesin opencode: ${ocVersion}${config.studio.opencode.model ? ` · model ${config.studio.opencode.model}` : ''}`
+      : `[studio] PERINGATAN: perintah '${config.studio.opencode.bin}' tidak bisa dijalankan; Studio hanya memakai akun Claude`);
+  }
   const studio = createStudio({
     root: config.studio.dir,
     dataDir: `${config.hub.dir}/studio`,
     instance: config.studio.instance,
     model: config.studio.model,
-    gateway: config.studio.gateway,
+    opencode: { ...config.studio.opencode, enabled: config.studio.opencode.enabled && Boolean(ocVersion) },
     maxRunning: config.studio.maxRunning,
     timeoutMs: config.studio.timeoutMin * 60_000,
     onFinish: (s, info) => {

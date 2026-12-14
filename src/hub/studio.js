@@ -6,8 +6,8 @@ import { randomUUID } from 'node:crypto';
 import { copyFileSync, cpSync, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { extname, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { startToolProxy } from './toolProxy.js';
 import { findCaption } from './caption.js';
+import { MODEL_RE, OPENCODE_ID, listOpencodeModels, normalizeOpencodeTool, opencodeArgs, opencodeConfig, syncOpencodeAgents } from './opencode.js';
 import { CLAUDE_BIN, ensureWorkspaceTrusted, killTree, listClaudeInstances, resolveInstanceDir } from './claudeAgent.js';
 
 // Tampilan untuk skill yang dikenal. Skill lain di .claude/skills tetap muncul dengan tampilan umum.
@@ -73,29 +73,11 @@ const SYSTEM_PROMPT = `Kamu dijalankan oleh "Studio" di Render Hub (web), di ser
 - Jangan memakai run_in_background (proses berhenti saat balasanmu selesai). Perintah sampai ±25 menit jalankan biasa dengan timeout Bash yang cukup (maks. 1800000 ms). Render yang lebih lama: jalankan \`nohup <perintah> > contents/<slug>/video/render.log 2>&1 &\`, laporkan bahwa render berjalan, lalu berhenti; user akan menanyakan statusnya (cek log dan file hasil).
 - Balas ringkas dalam bahasa Indonesia.`;
 
-/** Environment Claude Code untuk gateway pihak ketiga (dipakai Studio dan `npm run studio:check`). */
-export function gatewayEnv(base, gateway, model = '') {
-  const env = { ...base };
-  // token OAuth/kunci/model lain di environment bot bisa mengalahkan pengaturan gateway
-  for (const k of ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL',
-    'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_SMALL_FAST_MODEL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX',
-    'CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS']) delete env[k];
-  env.ANTHROPIC_BASE_URL = gateway.baseUrl;
-  env.ANTHROPIC_API_KEY = gateway.apiKey;
-  // alias model (sonnet/opus/haiku) dipakai agent skill -> arahkan ke ID yang dikenal gateway
-  const map = {
-    ANTHROPIC_MODEL: model,
-    ANTHROPIC_DEFAULT_SONNET_MODEL: gateway.sonnetModel || model,
-    ANTHROPIC_DEFAULT_OPUS_MODEL: gateway.opusModel || model,
-    ANTHROPIC_DEFAULT_HAIKU_MODEL: gateway.smallModel || '',
-    ANTHROPIC_SMALL_FAST_MODEL: gateway.smallModel || '',
-  };
-  for (const [k, v] of Object.entries(map)) if (v) env[k] = v;
-  env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
-  // header anthropic-beta eksperimental sering membuat gateway menolak request atau membuang daftar tool
-  if (!gateway.betas) env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS = '1';
-  return env;
-}
+// Tambahan khusus mesin opencode (nama tool dan agen berbeda dari Claude Code).
+const OPENCODE_RULES = `
+- Dokumen skill menyebut tool Claude Code (Agent/Task, Bash, Read, Edit...). Padanannya di sini: tool subagent/task, shell, read, edit, write, glob, grep, skill.
+- Agen skill (mis. horror-producer, explain-writer) tersedia sebagai subagent dengan nama yang sama. Bila subagent tidak bisa dipanggil, baca .claude/agents/<nama>.md lalu kerjakan instruksinya sendiri.
+- Kerjakan tugas sampai selesai dengan memanggil tool; jangan berhenti hanya untuk mengumumkan rencana atau langkah berikutnya.`;
 
 export class StudioError extends Error {
   constructor(status, message) {
@@ -259,15 +241,40 @@ export function createStudio(opts) {
     saveTimers.set(s.id, setTimeout(() => saveNow(s), 400));
   }
 
-  // Gateway API (mis. ANTHROPIC_BASE_URL pihak ketiga). Kosong = langganan Claude di ~/claude-instances.
-  const gateway = opts.gateway?.baseUrl && opts.gateway?.apiKey ? opts.gateway : null;
-  const GATEWAY_ID = 'gateway';
-  const gatewayDir = join(dataDir, 'claude-config'); // config Claude Code untuk proyek baru tanpa akun langganan
-  // gateway tanpa tool use native: Claude Code -> proxy penerjemah lokal -> gateway
-  const proxy = gateway && gateway.tools !== 'native'
-    ? startToolProxy({ baseUrl: gateway.baseUrl, apiKey: gateway.apiKey, log: (t) => console.log(`[studio-proxy] ${t}`), fetchImpl: opts.fetch })
-    : null;
-  proxy?.ready.catch((err) => console.error('[studio-proxy] gagal start:', err.message));
+  // Mesin utama: opencode (satu "akun" virtual). Akun Claude Code di ~/claude-instances = cadangan.
+  const oc = opts.opencode?.enabled ? { bin: opts.opencode.bin || 'opencode', model: opts.opencode.model || '' } : null;
+  const ocRules = join(dataDir, 'opencode-rules.md');
+  if (oc) {
+    writeFileSync(ocRules, `# Aturan Studio (Render Hub)\n\n${SYSTEM_PROMPT}\n${OPENCODE_RULES}\n`);
+    try {
+      const agents = syncOpencodeAgents(root);
+      if (agents.length) console.log(`[studio] agen opencode disinkronkan: ${agents.join(', ')}`);
+    } catch (err) {
+      console.error('[studio] sinkron agen opencode gagal:', err.message);
+    }
+  }
+  const isOc = (s) => s.instanceId === OPENCODE_ID;
+
+  // daftar model opencode (untuk pilihan model per proyek), diperbarui di latar paling cepat tiap 10 menit
+  const listModels = opts.opencode?.listModels || (() => listOpencodeModels(oc.bin));
+  let ocModels = [];
+  let modelsAt = 0;
+  let modelsLoading = null;
+  function refreshModels(force = false) {
+    if (!oc || modelsLoading || (!force && Date.now() - modelsAt < 10 * 60_000)) return modelsLoading || Promise.resolve(ocModels);
+    modelsLoading = Promise.resolve(listModels())
+      .then((list) => {
+        if (Array.isArray(list) && list.length) ocModels = list;
+        modelsAt = Date.now();
+        return ocModels;
+      })
+      .catch((err) => { console.error('[studio] daftar model opencode gagal:', err.message); return ocModels; })
+      .finally(() => { modelsLoading = null; });
+    return modelsLoading;
+  }
+  refreshModels();
+  /** Model opencode yang dipakai sesi ini. */
+  const modelOf = (s) => s.ocModel || oc?.model || '';
 
   backupSessions(dataDir, opts.backupDir || join(dataDir, '..', 'studio-backups'), opts.backupKeep ?? 14);
 
@@ -277,6 +284,14 @@ export function createStudio(opts) {
     try {
       const s = JSON.parse(readFileSync(join(dataDir, f), 'utf8'));
       if (!ID_RE.test(s.id)) continue;
+      if (s.instanceId === 'gateway') {
+        // mesin gateway (claudespro) sudah dihapus: proyek lama pindah ke mesin utama, riwayat chat dibawa sebagai ringkasan
+        s.instanceId = instances().default;
+        s.handoff = true;
+        s.provider = isOc(s) ? 'opencode' : 'langganan';
+        pushMsg(s, { role: 'system', text: `🔁 Mesin gateway claudespro sudah dihapus. Proyek ini dipindah ke ${engineLabel(s.instanceId)}; riwayat chat dikirim sebagai ringkasan pada pesan berikutnya.` });
+        saveNow(s);
+      }
       if (s.status === 'running') {
         s.status = 'error';
         s.error = 'Terputus karena Render Hub restart';
@@ -303,40 +318,52 @@ export function createStudio(opts) {
   }
 
   /**
-   * Pilihan "mesin" proyek: akun langganan Claude (~/claude-instances) dan/atau gateway (satu akun virtual).
-   * Default: STUDIO_INSTANCE bila ada di daftar, lain gateway (bila diisi), lain akun pertama.
+   * Pilihan "mesin" proyek: opencode (utama) dan akun langganan Claude di ~/claude-instances (cadangan).
+   * Default: STUDIO_INSTANCE bila ada di daftar, lain opencode (bila aktif), lain akun Claude pertama.
    */
   function instances() {
     const real = instancesFn();
-    const list = gateway ? [GATEWAY_ID, ...real] : real;
+    const list = oc ? [OPENCODE_ID, ...real] : real;
     const def = opts.instance && list.includes(opts.instance) ? opts.instance : list[0] || '';
     return { list, default: def };
   }
-  /** Sesi ini dijalankan lewat gateway? (sesi berakun langganan selalu memakai Claude asli) */
-  const viaGateway = (s) => Boolean(gateway) && s.instanceId === GATEWAY_ID;
+  function engineLabel(id, model = oc?.model) {
+    return id === OPENCODE_ID ? `opencode${model ? ` (${model})` : ''}` : `akun Claude ${id}`;
+  }
 
-  /** Info provider untuk UI; API key TIDAK pernah dikirim. */
+  /** Info mesin untuk UI. */
   function provider() {
-    if (!gateway) return { mode: 'subscription' };
-    let host = gateway.baseUrl;
-    try { host = new URL(gateway.baseUrl).host; } catch { /* biarkan apa adanya */ }
-    return { mode: 'gateway', host, model: opts.model || null, tools: proxy ? 'xml' : 'native' };
+    refreshModels();
+    return { mode: oc ? 'opencode' : 'subscription', model: oc?.model || null, ...(oc ? { models: ocModels } : {}) };
   }
 
-  /** Folder config Claude Code untuk sesi ini. Sesi lama tetap memakai folder akunnya agar --resume menemukan transkripnya. */
-  function configDirFor(s) {
-    if (s.instanceId !== GATEWAY_ID) return instanceDirFn(s.instanceId);
-    if (!gateway) return null;
-    mkdirSync(gatewayDir, { recursive: true });
-    return gatewayDir;
-  }
+  /** Folder config Claude Code untuk sesi berakun Claude. */
+  const configDirFor = (s) => (isOc(s) ? null : instanceDirFn(s.instanceId));
   const dirForInstance = (instanceId) => configDirFor({ instanceId });
+  /** ID sesi Claude Code (berganti bila proyek kembali dari opencode, agar tidak melanjutkan transkrip yang usang). */
+  const claudeSid = (s) => s.claudeSessionId || s.id;
 
-  function envFor(s) {
-    if (!viaGateway(s)) return { ...process.env };
-    // mode xml: Claude Code hanya kenal proxy lokal + token lokal; kunci gateway asli tidak masuk ke proses Claude
-    if (proxy) return gatewayEnv(process.env, { ...gateway, baseUrl: proxy.url(), apiKey: proxy.token }, opts.model);
-    return gatewayEnv(process.env, gateway, opts.model);
+  /** Ringkasan riwayat chat untuk mesin yang baru mengambil alih proyek (tanpa transkrip mesin sebelumnya). */
+  function recap(s, latest = '') {
+    const lines = [];
+    let budget = 24_000;
+    let skipped = false;
+    for (const m of [...s.messages].reverse()) {
+      if (m.role !== 'user' && m.role !== 'assistant') continue;
+      const t = String(m.text || '').trim();
+      if (!t) continue;
+      if (!skipped && m.role === 'user' && t === latest) { skipped = true; continue; } // pesan terbaru dikirim terpisah
+      const line = `[${m.role === 'user' ? 'User' : 'Asisten'}] ${t.length > 2000 ? `${t.slice(0, 2000)}…` : t}`;
+      if (budget - line.length < 0) break;
+      budget -= line.length;
+      lines.unshift(line);
+    }
+    const files = s.files.filter((f) => !f.missing).slice(0, 40).map((f) => `- ${f.path}`);
+    return [
+      'Proyek ini sudah berjalan di mesin AI lain. Lanjutkan dari kondisi file proyek yang ada; jangan mengulang dari awal.',
+      lines.length ? `Riwayat chat sejauh ini (lama → baru):\n${lines.join('\n\n')}` : '',
+      files.length ? `File hasil yang sudah ada:\n${files.join('\n')}` : '',
+    ].filter(Boolean).join('\n\n');
   }
 
   function summary(s) {
@@ -351,6 +378,7 @@ export function createStudio(opts) {
       updatedAt: s.updatedAt,
       instanceId: s.instanceId,
       provider: s.provider || null,
+      model: isOc(s) ? modelOf(s) || null : null,
       preview: lastText ? oneLine(lastText.text, 160) : '',
       fileCount: s.files.length,
     };
@@ -413,12 +441,16 @@ export function createStudio(opts) {
     return found;
   }
 
+  /** Sudah ada percakapan di mesin sesi ini? */
+  const engineStarted = (s) => (isOc(s) ? Boolean(s.ocSession) : Boolean(s.started));
+
   function buildPrompt(s, text, attachments) {
     const parts = [];
-    if (!s.started) {
+    if (!engineStarted(s) || s.handoff) {
       parts.push(`Gunakan skill \`${s.skill}\` (baca dan ikuti .claude/skills/${s.skill}/SKILL.md) untuk permintaan ini.`);
       parts.push(`Ide dari user:\n${s.idea}`);
-      if (text && text !== s.idea) parts.push(text);
+      if (s.handoff) parts.push(recap(s, text));
+      if (text && text !== s.idea) parts.push(s.handoff ? `Pesan terbaru user:\n${text}` : text);
     } else {
       parts.push(text || 'Lanjutkan.');
     }
@@ -429,43 +461,47 @@ export function createStudio(opts) {
   }
 
   function run(s, prompt) {
-    if (running.has(s.id)) throw new StudioError(409, 'Claude masih mengerjakan proyek ini');
+    if (running.has(s.id)) throw new StudioError(409, 'AI masih mengerjakan proyek ini');
     if (running.size >= maxRunning) throw new StudioError(429, `Sudah ada ${running.size} proyek yang sedang dikerjakan. Tunggu salah satunya selesai.`);
-    const configDir = configDirFor(s);
-    if (!configDir) throw new StudioError(409, `Instance Claude '${s.instanceId}' tidak ditemukan di server`);
     if (!existsSync(join(root, '.claude', 'skills', s.skill))) throw new StudioError(409, `Skill '${s.skill}' tidak ada di ${root}`);
-    if (!opts.spawn) ensureWorkspaceTrusted(configDir, root);
-    if (viaGateway(s) && proxy && !proxy.url()) throw new StudioError(503, 'Proxy gateway belum siap, coba lagi sebentar');
-
-    const args = [
-      '-p',
-      '--output-format', 'stream-json',
-      '--verbose',
-      '--permission-mode', 'acceptEdits',
-      '--allowedTools', ALLOWED_TOOLS.join(','),
-      '--disallowedTools', DISALLOWED_TOOLS.join(','),
-      '--append-system-prompt', SYSTEM_PROMPT,
-      ...(s.started ? ['--resume', s.id] : ['--session-id', s.id]),
-      // mode gateway: model diatur lewat ANTHROPIC_MODEL (alias tidak boleh lolos ke gateway)
-      ...(opts.model && !gateway ? ['--model', opts.model] : []), // STUDIO_MODEL = ID model gateway; akun langganan memakai default Claude Code
-    ];
-    const child = spawn(claudeBin, args, {
-      cwd: root,
-      detached: process.platform !== 'win32',
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: {
-        ...envFor(s),
-        CLAUDE_CONFIG_DIR: configDir,
-        BASH_DEFAULT_TIMEOUT_MS: '600000',
-        BASH_MAX_TIMEOUT_MS: '1800000',
-      },
-    });
+    const viaOc = isOc(s);
+    let child;
+    if (viaOc) {
+      if (!oc) throw new StudioError(409, 'Mesin opencode tidak aktif di server (cek perintah opencode / STUDIO_OPENCODE)');
+      child = spawn(oc.bin, opencodeArgs({ model: modelOf(s), session: s.ocSession, title: s.title }), {
+        cwd: root,
+        detached: process.platform !== 'win32',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, OPENCODE_CONFIG_CONTENT: opencodeConfig(ocRules), OPENCODE_DISABLE_AUTOUPDATE: '1' },
+      });
+    } else {
+      const configDir = configDirFor(s);
+      if (!configDir) throw new StudioError(409, `Instance Claude '${s.instanceId}' tidak ditemukan di server`);
+      if (!opts.spawn) ensureWorkspaceTrusted(configDir, root);
+      const args = [
+        '-p',
+        '--output-format', 'stream-json',
+        '--verbose',
+        '--permission-mode', 'acceptEdits',
+        '--allowedTools', ALLOWED_TOOLS.join(','),
+        '--disallowedTools', DISALLOWED_TOOLS.join(','),
+        '--append-system-prompt', SYSTEM_PROMPT,
+        ...(s.started ? ['--resume', claudeSid(s)] : ['--session-id', claudeSid(s)]),
+        ...(opts.model ? ['--model', opts.model] : []),
+      ];
+      child = spawn(claudeBin, args, {
+        cwd: root,
+        detached: process.platform !== 'win32',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, CLAUDE_CONFIG_DIR: configDir, BASH_DEFAULT_TIMEOUT_MS: '600000', BASH_MAX_TIMEOUT_MS: '1800000' },
+      });
+    }
     const ctl = { child, stopped: false, timedOut: false };
     running.set(s.id, ctl);
     s.status = 'running';
     s.error = null;
     s.runStartedAt = Date.now();
-    s.provider = viaGateway(s) ? provider().host : 'langganan';
+    s.provider = viaOc ? 'opencode' : 'langganan';
     saveNow(s);
 
     const startedAt = Date.now();
@@ -475,18 +511,45 @@ export function createStudio(opts) {
     let resultErr = null;
     let gotText = false;
     let toolCalls = 0;
-    let initTools = null;
-    let initModel = '';
     let stderr = '';
     let buf = '';
 
+    // event `opencode run --format json`: step_start / text / tool_use / step_finish / error
+    const handleOc = (e) => {
+      if (e.sessionID && s.ocSession !== e.sessionID && e.type !== 'error') {
+        s.ocSession = e.sessionID;
+        s.handoff = false;
+      }
+      const p = e.part || {};
+      if (e.type === 'text' && p.text?.trim()) {
+        gotText = true;
+        runTexts.push(p.text);
+        if (current) current.text += `
+
+${p.text}`;
+        else current = pushMsg(s, { role: 'assistant', text: p.text });
+        return;
+      }
+      if (e.type === 'tool_use') {
+        toolCalls += 1;
+        const st = p.state || {};
+        const t = normalizeOpencodeTool(p.tool, st.input);
+        const m = pushMsg(s, { role: 'tool', text: summarizeTool(t.name, t.input, root), tool: t.name });
+        if (st.status === 'error') m.error = oneLine(st.error || st.output || 'gagal', 300);
+        current = null;
+        return;
+      }
+      if (e.type === 'step_finish') {
+        if (typeof p.cost === 'number') s.costUsd = (s.costUsd || 0) + p.cost;
+        return;
+      }
+      if (e.type === 'error') resultErr = oneLine(e.error?.message || e.error?.data?.message || JSON.stringify(e.error || {}), 500);
+    };
     const handle = (e) => {
+      if (viaOc) return handleOc(e);
       if (e.type === 'system' && e.subtype === 'init') {
-        initTools = Array.isArray(e.tools) ? e.tools : null;
-        initModel = e.model || '';
-        if (!s.started) {
-          s.started = true;
-        }
+        s.started = true;
+        s.handoff = false;
         return;
       }
       if (e.type === 'system' && e.subtype === 'informational' && e.content) {
@@ -571,19 +634,18 @@ export function createStudio(opts) {
       } else if (ctl.timedOut) {
         error = `Melewati batas waktu ${Math.round(timeoutMs / 60000)} menit`;
       } else if (spawnErr) {
-        error = spawnErr.code === 'ENOENT' ? `Perintah '${claudeBin}' tidak ditemukan di server` : spawnErr.message;
+        error = spawnErr.code === 'ENOENT' ? `Perintah '${viaOc ? oc.bin : claudeBin}' tidak ditemukan di server` : spawnErr.message;
       } else if (resultErr) {
         error = resultErr;
       } else if (code !== 0) {
-        error = oneLine(stderr, 500) || `Claude berhenti dengan kode ${code}`;
+        error = oneLine(stderr, 500) || `${viaOc ? 'opencode' : 'Claude'} berhenti dengan kode ${code}`;
       }
       if (error) pushMsg(s, { role: 'system', text: `⚠️ ${error}`, error: true });
-      // gateway yang membuang tool: Claude hanya menjawab teks tanpa menjalankan apa pun
-      if (viaGateway(s) && !error && !ctl.stopped && toolCalls === 0 && !s.toolWarned) {
-        const noTools = initTools && !initTools.includes('Bash') ? ' Claude Code tidak memuat tool Bash.' : '';
+      // model yang tidak memanggil tool: hanya menjawab teks tanpa menjalankan apa pun (diberi tahu sekali)
+      if (viaOc && !error && !ctl.stopped && toolCalls === 0 && !s.toolWarned) {
         pushMsg(s, {
           role: 'system',
-          text: `ℹ️ Balasan ini tidak menjalankan tool apa pun (model ${initModel || '?'} via ${provider().host}).${noTools} Bila Claude seharusnya membuat file/menjalankan skrip, cek gateway dengan \`npm run studio:check\` di server.`,
+          text: `ℹ️ Balasan ini tidak menjalankan tool apa pun (${engineLabel(OPENCODE_ID)}). Bila seharusnya ada file yang dibuat/skrip yang dijalankan, kirim "lanjutkan kerjakan dengan tool", atau ganti mesin proyek ke akun Claude.`,
         });
         s.toolWarned = true;
       }
@@ -610,7 +672,7 @@ export function createStudio(opts) {
     const inst = instances();
     const chosen = instanceId || inst.default;
     if (!chosen || !inst.list.includes(chosen)) {
-      throw new StudioError(409, 'Belum ada instance Claude di server (~/claude-instances) dan gateway (STUDIO_BASE_URL + STUDIO_API_KEY) belum diisi');
+      throw new StudioError(409, 'Belum ada mesin AI di server: opencode tidak aktif dan tidak ada instance Claude di ~/claude-instances');
     }
     const now = Date.now();
     const s = {
@@ -651,7 +713,7 @@ export function createStudio(opts) {
     });
     if (!msg && !files.length) throw new StudioError(400, 'Pesan kosong');
     if (msg.length > 8000) throw new StudioError(400, 'Pesan terlalu panjang (maks. 8000 karakter)');
-    if (running.has(id)) throw new StudioError(409, 'Claude masih mengerjakan proyek ini. Tunggu atau klik Hentikan.');
+    if (running.has(id)) throw new StudioError(409, 'AI masih mengerjakan proyek ini. Tunggu atau klik Hentikan.');
     const text2 = msg || 'Ini audionya. Lanjutkan.';
     pushMsg(s, { role: 'user', text: text2, attachments: files });
     run(s, buildPrompt(s, text2, files));
@@ -669,36 +731,71 @@ export function createStudio(opts) {
   }
 
   /**
-   * Pindahkan proyek ke mesin lain (mis. dari gateway ke akun Claude asli) tanpa kehilangan riwayat:
-   * transkrip Claude Code disalin ke folder config tujuan agar --resume tetap melanjutkan percakapan.
+   * Pindahkan proyek ke mesin lain. Antar akun Claude: transkrip Claude Code disalin agar --resume melanjutkan percakapan.
+   * Dari/ke opencode: transkrip tidak bisa dipindah, jadi mesin baru memulai sesi baru dengan ringkasan riwayat chat.
    */
   function switchEngine(id, instanceId) {
     const s = getOr404(id);
-    if (running.has(id)) throw new StudioError(409, 'Claude masih bekerja. Hentikan dulu atau tunggu selesai.');
+    if (running.has(id)) throw new StudioError(409, 'AI masih bekerja. Hentikan dulu atau tunggu selesai.');
     if (!instances().list.includes(instanceId)) throw new StudioError(400, `Mesin '${instanceId}' tidak tersedia di server`);
     if (s.instanceId === instanceId) return view(s);
-    const from = configDirFor(s);
-    const to = dirForInstance(instanceId);
-    if (!to) throw new StudioError(409, `Folder akun '${instanceId}' tidak ditemukan`);
-    let carried = !s.started;
-    const t = from && transcriptOf(from, id);
-    if (t) {
-      const dest = join(to, 'projects', t.project);
-      mkdirSync(dest, { recursive: true });
-      copyFileSync(t.file, join(dest, `${id}.jsonl`));
-      if (existsSync(t.dir)) cpSync(t.dir, join(dest, id), { recursive: true });
-      carried = true;
+    const fromOc = isOc(s);
+    const toOc = instanceId === OPENCODE_ID;
+    const hadHistory = s.messages.some((m) => m.role === 'assistant');
+    let note;
+    if (!fromOc && !toOc) {
+      const from = configDirFor(s);
+      const to = dirForInstance(instanceId);
+      if (!to) throw new StudioError(409, `Folder akun '${instanceId}' tidak ditemukan`);
+      const t = from && transcriptOf(from, claudeSid(s));
+      if (t) {
+        const dest = join(to, 'projects', t.project);
+        mkdirSync(dest, { recursive: true });
+        copyFileSync(t.file, join(dest, `${claudeSid(s)}.jsonl`));
+        if (existsSync(t.dir)) cpSync(t.dir, join(dest, claudeSid(s)), { recursive: true });
+        note = 'Riwayat percakapan ikut dipindah.';
+      } else if (s.started) {
+        s.started = false;
+        s.handoff = hadHistory;
+        note = 'Transkrip lama tidak ditemukan; riwayat chat dikirim sebagai ringkasan.';
+      }
+      if (!opts.spawn) ensureWorkspaceTrusted(to, root);
+    } else {
+      // ganti jenis mesin: sesi baru di mesin tujuan + ringkasan riwayat
+      if (toOc) s.ocSession = null;
+      else {
+        s.claudeSessionId = randomUUID();
+        s.started = false;
+      }
+      s.handoff = hadHistory;
+      note = hadHistory ? 'Riwayat chat dikirim sebagai ringkasan pada pesan berikutnya; file proyek tetap.' : '';
     }
-    if (!carried) s.started = false; // transkrip tidak ada: mulai sesi Claude baru, file proyek tetap
-    if (!opts.spawn) ensureWorkspaceTrusted(to, root);
-    const label = (i) => (i === GATEWAY_ID ? `gateway ${provider().host || ''}`.trim() : `akun Claude ${i}`);
     pushMsg(s, {
       role: 'system',
-      text: `🔁 Mesin proyek diganti: ${label(s.instanceId)} → ${label(instanceId)}. ${carried ? 'Riwayat percakapan ikut dipindah.' : 'Riwayat percakapan lama tidak ditemukan; Claude mulai dari file proyek yang ada.'} Kirim "lanjutkan" untuk meneruskan.`,
+      text: `🔁 Mesin proyek diganti: ${engineLabel(s.instanceId)} → ${engineLabel(instanceId)}. ${note || ''} Kirim "lanjutkan" untuk meneruskan.`.replace(/\s+/g, ' '),
     });
     s.instanceId = instanceId;
-    s.provider = viaGateway(s) ? provider().host : 'langganan';
+    s.provider = toOc ? 'opencode' : 'langganan';
     s.toolWarned = false;
+    saveNow(s);
+    return view(s);
+  }
+
+  /** Pilih model opencode untuk proyek ini ('' = model default server). Berlaku mulai pesan berikutnya. */
+  function setModel(id, model) {
+    const s = getOr404(id);
+    if (!isOc(s)) throw new StudioError(409, 'Pilihan model hanya untuk mesin opencode');
+    if (running.has(id)) throw new StudioError(409, 'AI masih bekerja. Hentikan dulu atau tunggu selesai.');
+    const want = String(model ?? '').trim();
+    if (want && (!MODEL_RE.test(want) || (ocModels.length && !ocModels.includes(want)))) {
+      throw new StudioError(400, `Model '${want.slice(0, 80)}' tidak tersedia di opencode server`);
+    }
+    const before = modelOf(s);
+    s.ocModel = want || null;
+    if (modelOf(s) !== before) {
+      pushMsg(s, { role: 'system', text: `🧠 Model diganti: ${before || 'default'} → ${modelOf(s) || 'default'}. Berlaku mulai pesan berikutnya; percakapan tetap dilanjutkan.` });
+      s.toolWarned = false;
+    }
     saveNow(s);
     return view(s);
   }
@@ -792,6 +889,8 @@ export function createStudio(opts) {
     send,
     stop,
     switchEngine,
+    setModel,
+    refreshModels,
     remove,
     saveUpload,
     resolveFile,
@@ -805,9 +904,7 @@ export function createStudio(opts) {
         ctl.stopped = true;
         killTree(ctl.child.pid);
       }
-      proxy?.close();
     },
-    /** Selesai saat proxy gateway (mode xml) siap; langsung selesai bila tidak ada proxy. */
-    ready: () => proxy?.ready ?? Promise.resolve(null),
+    ready: () => Promise.resolve(null),
   };
 }

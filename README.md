@@ -108,16 +108,17 @@ pilih skill → tulis ide → Claude menganalisis + menulis naskah (narasi.txt t
 → revisi lewat chat → "render final"
 ```
 
-- Tiap proyek = satu sesi `claude -p` di `STUDIO_DIR` (default `~/projects/FBPRO`), dilanjutkan dengan `--resume`, jadi Claude ingat seluruh percakapan. Riwayat chat tersimpan di `HUB_DIR/studio/<id>.json`; audio unggahan di `STUDIO_DIR/inbox/<id>/`.
-- Claude boleh memakai Bash/Read/Write/Edit/Agent/WebSearch di folder proyek (tanpa dialog izin), karena user tidak bisa menjawab dialog dari web. Hub sudah dilindungi login token harian.
-- File yang disebut Claude (`contents/…`, `topics/…`, `series/…`, `briefs/…`) bisa dibuka/diputar dari web; folder lain (mis. `.env`, `.claude`) tidak bisa.
-- Bila Claude bekerja lebih dari 1 menit, bot mengabari lewat Telegram saat selesai.
-- **Gateway API (opsional):** isi `STUDIO_BASE_URL` + `STUDIO_API_KEY` (+ `STUDIO_MODEL`, `STUDIO_SMALL_MODEL` dengan ID model yang tersedia di gateway). Proyek lama tetap memakai folder akunnya di `~/claude-instances` (tempat transkrip `--resume`), hanya endpoint API-nya yang berubah. Proyek baru tanpa akun langganan memakai `HUB_DIR/studio/claude-config`. Kosongkan kedua variabel untuk kembali ke langganan.
-  - Di mode gateway Studio mematikan header beta eksperimental Claude Code (`CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`) dan mengarahkan alias `sonnet`/`opus` (dipakai agent skill) ke `STUDIO_SONNET_MODEL`/`STUDIO_OPUS_MODEL` atau `STUDIO_MODEL`. `STUDIO_MODEL` harus ID lengkap dari `/v1/models` gateway.
-  - **Mode tool `xml` (default, `STUDIO_GATEWAY_TOOLS`)**: untuk gateway yang tidak mendukung tool use native (mis. claudespro). Studio menjalankan proxy lokal `127.0.0.1:<acak>` (`src/hub/toolProxy.js`): definisi tool ditulis ke system prompt, gateway menjawab dengan teks `<function_calls><invoke …>`, proxy mengubahnya jadi `tool_use` asli yang **dijalankan Claude Code di server**, lalu hasilnya dikirim balik ke gateway sebagai `<function_results>`. Teks yang ditulis model setelah blok `<invoke>` (hasil karangan) dibuang. Proses Claude hanya memegang token lokal; API key gateway hanya ada di proxy. Subagent skill ikut lewat proxy.
-  - **Claude hanya menjawab tanpa menjalankan apa pun?** Jalankan `npm run studio:check` di server. Skrip mengecek tool use di API gateway (biasa & streaming) lalu menjalankan Claude Code sungguhan (`echo` lewat Bash) dengan header beta dimatikan dan aktif. Bila API gateway sendiri tidak mengembalikan `tool_use`, gateway-nya yang membuang tool: ganti model/gateway atau kembali ke akun langganan.
+- **Mesin AI per proyek** (dipilih di header proyek):
+  - **opencode (utama)**: tiap proyek = satu sesi `opencode run --format json --session <id>` di `STUDIO_DIR` (default `~/projects/FBPRO`). Siapkan di server: pasang opencode, `opencode auth login`, isi `OPENCODE_MODEL` (format `provider/model`, lihat `opencode models`). opencode memuat `.claude/skills` sendiri; agen `.claude/agents/*.md` disalin otomatis ke `.opencode/agents/` saat Hub start. Aturan Studio dikirim lewat `OPENCODE_CONFIG_CONTENT` (instructions), dialog pertanyaan dimatikan, izin tool disetujui otomatis (`--auto`).
+  - **Akun Claude Code (cadangan)**: folder di `~/claude-instances` (`bash instance-sync.sh <instance>` dari laptop), satu sesi `claude -p` dilanjutkan dengan `--resume`.
+  - Ganti mesin di tengah proyek: antar akun Claude transkripnya ikut dipindah; dari/ke opencode, mesin baru memulai sesi baru dengan ringkasan riwayat chat dan daftar file proyek.
+  - Cek opencode di server: `npm run studio:check` (versi, tool call sungguhan, skill & agen terlihat).
+- Riwayat chat tersimpan di `HUB_DIR/studio/<id>.json`; audio unggahan di `STUDIO_DIR/inbox/<id>/`.
+- AI boleh memakai shell/baca/tulis/edit/subagent/web di folder proyek (tanpa dialog izin), karena user tidak bisa menjawab dialog dari web. Hub sudah dilindungi login token harian.
+- File yang disebut AI (`contents/…`, `topics/…`, `series/…`, `briefs/…`) bisa dibuka/diputar dari web; folder lain (mis. `.env`, `.claude`) tidak bisa.
+- Bila AI bekerja lebih dari 1 menit, bot mengabari lewat Telegram saat selesai.
 - **Cadangan riwayat:** saat Hub start, semua `HUB_DIR/studio/*.json` disalin ke `HUB_DIR/studio-backups/<tanggal>/` (sekali per hari, 14 hari terakhir).
-- **Syarat:** bot dijalankan dengan **PM2 di host** (bukan Docker), karena Studio memakai `claude` CLI, `~/claude-instances`, Python `.venv`, ffmpeg, dan Chromium milik host. Siapkan dari laptop: `bash fbpro-sync.sh --setup`.
+- **Syarat:** bot dijalankan dengan **PM2 di host** (bukan Docker), karena Studio memakai `opencode` / `claude` CLI, `~/claude-instances`, Python `.venv`, ffmpeg, dan Chromium milik host. Siapkan dari laptop: `bash fbpro-sync.sh --setup`.
 
 ### Login
 

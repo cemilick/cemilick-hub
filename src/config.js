@@ -72,26 +72,18 @@ export const config = {
   studio: {
     // Root proyek FBPRO di server (berisi .claude/skills, topics, contents)
     dir: process.env.STUDIO_DIR?.trim() || join(homedir(), 'projects', 'FBPRO'),
-    // Nama folder instance di ~/claude-instances; kosong = instance pertama
+    // Mesin default proyek baru: 'opencode' atau nama folder di ~/claude-instances; kosong = opencode (bila aktif)
     instance: process.env.STUDIO_INSTANCE?.trim() || '',
     model: process.env.STUDIO_MODEL?.trim() || '',
     maxRunning: number('STUDIO_MAX_RUNNING', 2),
     timeoutMin: number('STUDIO_TIMEOUT_MIN', 90),
     maxUploadMb: number('STUDIO_MAX_UPLOAD_MB', 300),
-    // Gateway API pihak ketiga yang kompatibel Anthropic (opsional). Diisi keduanya = Studio memakai gateway.
-    gateway: {
-      baseUrl: process.env.STUDIO_BASE_URL?.trim().replace(/\/+$/, '') || '',
-      apiKey: process.env.STUDIO_API_KEY?.trim() || '',
-      smallModel: process.env.STUDIO_SMALL_MODEL?.trim() || '',
-      // ID model gateway untuk alias "sonnet"/"opus" (dipakai agent skill: model: sonnet). Kosong = STUDIO_MODEL.
-      sonnetModel: process.env.STUDIO_SONNET_MODEL?.trim() || '',
-      opusModel: process.env.STUDIO_OPUS_MODEL?.trim() || '',
-      // Header beta eksperimental Claude Code sering ditolak/dibuang gateway pihak ketiga -> tool hilang. Default: dimatikan.
-      betas: /^(1|true|yes|on)$/i.test(process.env.STUDIO_GATEWAY_BETAS?.trim() || ''),
-      // xml   : gateway tanpa tool use native (mis. claudespro). Proxy lokal menerjemahkan <invoke> <-> tool_use;
-      //         gateway yang berpikir, Claude Code di server yang menjalankan tool.
-      // native: gateway mendukung tool use Anthropic secara langsung.
-      tools: process.env.STUDIO_GATEWAY_TOOLS?.trim().toLowerCase() === 'native' ? 'native' : 'xml',
+    // Mesin utama Studio: opencode (`opencode run`). Akun Claude di ~/claude-instances tetap tersedia sebagai cadangan.
+    opencode: {
+      enabled: !/^(0|false|no|off)$/i.test(process.env.STUDIO_OPENCODE?.trim() || ''),
+      bin: process.env.OPENCODE_BIN?.trim() || 'opencode',
+      // provider/model, mis. opencode/big-pickle; kosong = model default di config opencode server
+      model: process.env.OPENCODE_MODEL?.trim() || '',
     },
   },
   schedule: {

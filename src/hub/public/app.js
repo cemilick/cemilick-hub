@@ -749,13 +749,17 @@ function hubApp() {
     return h('section', { class: 'card agent-empty' }, h('div', { class: 'spinner' }), h('p', { class: 'muted small' }, text));
   }
 
+  /** Label mesin AI: opencode (utama) atau akun Claude Code (cadangan). */
+  function engineLabel(i, meta = studio.meta) {
+    if (i === 'opencode') return `⚡ opencode${meta?.provider?.model ? ` · ${meta.provider.model}` : ''}`;
+    return `🟣 Claude · ${i}`;
+  }
+
   function studioWarnings(meta) {
     const warns = [];
     if (!meta.skills.length) warns.push(['Tidak ada skill di ', h('code', {}, `${meta.root}/.claude/skills`), '. Jalankan ', h('code', {}, 'bash fbpro-sync.sh'), ' dari laptop.']);
-    if (!meta.instances.list.length) warns.push(['Belum ada akun Claude di ', h('code', {}, '~/claude-instances'), ' server.']);
-    if (meta.provider?.mode === 'gateway') {
-      warns.push(['Studio memakai gateway API ', h('code', {}, meta.provider.host), meta.provider.model ? [' · model ', h('code', {}, meta.provider.model)] : '', '. Proyek lama tetap bisa dilanjutkan.']);
-    }
+    if (!meta.instances.list.length) warns.push(['Belum ada mesin AI di server: pasang ', h('code', {}, 'opencode'), ' (lalu ', h('code', {}, 'opencode auth login'), ') atau akun Claude di ', h('code', {}, '~/claude-instances'), '.']);
+    else if (meta.provider?.mode !== 'opencode') warns.push(['opencode tidak aktif di server; Studio memakai akun Claude. Cek dengan ', h('code', {}, 'npm run studio:check'), '.']);
     return warns.map((w) => h('p', { class: 'hint small' }, '⚠️ ', ...w));
   }
 
@@ -877,7 +881,7 @@ function hubApp() {
       idea.value = studio.drafts.get(`new:${skillId}`) || '';
       idea.addEventListener('input', () => studio.drafts.set(`new:${skillId}`, idea.value));
       const inst = meta.instances.list.length > 1
-        ? h('select', { class: 'select' }, meta.instances.list.map((i) => h('option', { value: i, selected: i === meta.instances.default || null }, i)))
+        ? h('select', { class: 'select' }, meta.instances.list.map((i) => h('option', { value: i, selected: i === meta.instances.default || null }, engineLabel(i, meta))))
         : null;
       const btn = h('button', { type: 'submit', class: 'primary', disabled: !meta.instances.list.length || null }, 'Mulai buat naskah →');
       const form = h('form', {
@@ -905,7 +909,7 @@ function hubApp() {
       h('label', { class: 'field' }, h('b', {}, 'Mau video seperti apa?'),
         h('span', { class: 'muted small' }, 'Tulis ide seadanya: topik, sudut pandang, gaya, atau contoh hook. Claude akan menganalisis, menulis naskah, lalu menunggu audio darimu.'),
         idea),
-      inst ? h('label', { class: 'field inline' }, h('span', { class: 'small muted' }, 'Akun Claude'), inst) : null,
+      inst ? h('label', { class: 'field inline' }, h('span', { class: 'small muted' }, 'Mesin AI'), inst) : null,
       k.audio.length ? h('p', { class: 'hint small' }, '🎙️ Setelah naskah jadi, kamu akan diminta mengunggah: ', ...k.audio.flatMap((a, i) => [i ? ', ' : '', h('code', {}, a)])) : null,
       h('details', { class: 'skill-about' }, h('summary', { class: 'small' }, 'Tentang skill ini'), h('p', { class: 'muted small' }, k.description)),
       h('div', { class: 'actions end' }, btn));
@@ -1148,20 +1152,19 @@ function hubApp() {
       const copy = h('button', { type: 'button', class: 'ghost small msg-copy', onclick: () => copyText(m.text, copy) }, 'Salin');
       const previews = mentioned(m.text).map(preview).filter(Boolean);
       return h('div', { class: 'agent-msg assistant' },
-        h('div', { class: 'agent-msg-role' }, h('span', {}, `${skillOf(s.skill).emoji} Claude`), copy),
+        h('div', { class: 'agent-msg-role' }, h('span', {}, `${skillOf(s.skill).emoji} ${s.instanceId === 'opencode' ? 'AI' : 'Claude'}`), copy),
         h('div', { class: 'agent-msg-body' }, renderRich(m.text)),
         previews.length ? h('div', { class: 'msg-files' }, previews) : null);
     }
 
-    /** Pilih "mesin" proyek (akun Claude asli / gateway); riwayat ikut dipindah. */
+    /** Pilih "mesin" proyek (opencode / akun Claude); riwayat ikut dipindah atau diringkas. */
     function engineSelect(running) {
       const inst = studio.meta?.instances;
       if (!inst || inst.list.length < 2) return null;
-      const host = studio.meta.provider?.host || 'gateway';
-      const label = (i) => (i === 'gateway' ? `🌐 ${host}` : `🟣 Claude · ${i}`);
+      const label = (i) => engineLabel(i);
       const sel = h('select', {
         class: 'select small engine-select', disabled: running || Boolean(lockedJob()),
-        title: running ? 'Hentikan Claude dulu untuk mengganti mesin' : 'Mesin yang mengerjakan proyek ini',
+        title: running ? 'Hentikan AI dulu untuk mengganti mesin' : 'Mesin yang mengerjakan proyek ini',
       }, inst.list.map((i) => h('option', { value: i, selected: i === s.instanceId || null }, label(i))));
       sel.addEventListener('change', async () => {
         const target = sel.value;
@@ -1179,6 +1182,36 @@ function hubApp() {
       return sel;
     }
 
+    /** Pilih model opencode untuk proyek ini (hanya mesin opencode). */
+    function modelSelect(running) {
+      if (s.instanceId !== 'opencode') return null;
+      const prov = studio.meta?.provider || {};
+      const models = prov.models || [];
+      const current = s.model || prov.model || '';
+      if (!models.length && !current) return null;
+      const list = [...new Set([...(current && !models.includes(current) ? [current] : []), ...models])];
+      const sel = h('select', {
+        class: 'select small model-select', disabled: running || Boolean(lockedJob()),
+        title: running ? 'Hentikan AI dulu untuk mengganti model' : 'Model AI untuk proyek ini (berlaku mulai pesan berikutnya)',
+      },
+      h('option', { value: '', selected: !s.model || null }, `🧠 default${prov.model ? ` · ${prov.model}` : ''}`),
+      list.map((m) => h('option', { value: m, selected: m === s.model || null }, `🧠 ${m}`)));
+      sel.addEventListener('change', async () => {
+        const target = sel.value;
+        sel.disabled = true;
+        try {
+          const r = await api(`/api/studio/sessions/${id}/model`, { model: target });
+          apply(r.session, true);
+          notice(`Model diganti ke ${target || 'default'}. Berlaku mulai pesan berikutnya.`, 'ok');
+        } catch (e) {
+          notice(e.message, 'err');
+          sel.value = s.model || '';
+          sel.disabled = false;
+        }
+      });
+      return sel;
+    }
+
     function paintHead() {
       const k = skillOf(s.skill);
       const running = s.status === 'running';
@@ -1188,10 +1221,11 @@ function hubApp() {
           h('span', { class: 'agent-avatar' }, k.emoji),
           h('div', { class: 'grow' },
             h('b', { class: 'clip' }, s.title),
-            h('span', { class: 'muted small' }, `${k.label} · ${s.provider && s.provider !== 'langganan' ? `via ${s.provider}` : `akun ${s.instanceId}`} · dibuat ${fmtDate(new Date(s.createdAt).toISOString())}${s.costUsd ? ` · $${s.costUsd.toFixed(2)}` : ''}`)),
+            h('span', { class: 'muted small' }, `${k.label} · ${s.instanceId === 'opencode' ? `opencode${s.model ? ` · ${s.model}` : ''}` : `akun ${s.instanceId}`} · dibuat ${fmtDate(new Date(s.createdAt).toISOString())}${s.costUsd ? ` · $${s.costUsd.toFixed(2)}` : ''}`)),
           sessionBadge(s)),
         h('div', { class: 'actions' },
           engineSelect(running),
+          modelSelect(running),
           finalAction(running),
           running
             ? h('button', { class: 'small danger', onclick: stop }, '■ Hentikan')
@@ -1334,7 +1368,7 @@ function hubApp() {
       };
       upd();
       tick = setInterval(upd, 1000);
-      live.replaceChildren(h('div', { class: 'typing' }, h('i'), h('i'), h('i')), h('span', { class: 'small' }, 'Claude sedang bekerja '), clock, step);
+      live.replaceChildren(h('div', { class: 'typing' }, h('i'), h('i'), h('i')), h('span', { class: 'small' }, s.instanceId === 'opencode' ? 'AI sedang bekerja ' : 'Claude sedang bekerja '), clock, step);
     }
 
     function apply(next, forceScroll = false) {
