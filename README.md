@@ -127,6 +127,13 @@ pilih skill → tulis ide → Claude menganalisis + menulis naskah (narasi.txt t
 - 5 kali gagal dari satu IP → blokir 15 menit. Setiap login baru dikabarkan ke Telegram.
 - `Logout semua sesi` di web atau `/logoutall` di bot.
 
+### API-only & akses lewat gateway
+
+- Domain lama `hub.cemilick.com` dan `chat.cemilick.com` sudah tidak dipakai. Service ini sekarang **hanya API** (tanpa HTML/`public/`): `GET /healthz`, `POST /api/login` (JSON `{token}` -> `Set-Cookie hub_sid`), `POST /api/logout`, `GET /api/session`, `POST /api/logout-all`, `POST /api/chat/verify` (verifikasi sesi server-ke-server), `/api/state`, `/api/upload`, `/api/insights`, `/api/studio/*`, `/media/*`, `/api/jobs/:id/*`.
+- Semua akses publik lewat gateway **`api-cemilick`** (`api.cemilick.com`): `/api/hub/*` -> hub `/api/*` (`/api/hub/media/*` -> `/media/*`), dan `/api/session` dll. Gateway mengirim `X-Hub: 1` dan membuang `Origin`/`Referer`.
+- UI penuh (dashboard, generate, scratch/studio, continue, final, history) + login ada di React **`cemilick.com/hub`**; chat ada di **`cemilick.com/chat`** (service `../chat-cemilick`, AI opencode CLI). Tidak ada lagi token chat terenkripsi/iframe: identitas chat mengikuti cookie sesi gateway (`X-Chat-User` = `id_hash` sesi dari `GET /api/session`).
+- `.env` hub tidak lagi butuh `CHAT_TOKEN_SECRET`/`CHAT_URL`/`CHAT_ENABLED`; `CHAT_VERIFY_SECRET` (atau fallback `CHAT_VERIFY_SECRET` hub lama) tetap dipakai untuk `/api/chat/verify`. Detail di `../api-cemilick/README.md` dan `../chat-cemilick/README.md`.
+
 ### Keamanan render
 
 Zip hanya boleh berisi `manifest.json`, `project/` dan `audio/` dengan ekstensi yang diizinkan (tanpa path `..`, tanpa symlink). `render.mjs` dari zip **tidak** dipakai: kode adegan hanya dijalankan di dalam halaman Chromium, pengendali render milik server sendiri. Jalankan tetap di Docker.

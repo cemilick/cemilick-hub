@@ -32,12 +32,12 @@ function fakeSpawn(script, calls) {
     child.stdin.on('data', (c) => (prompt += c));
     child.stdin.on('end', () => {
       calls.push({ bin, args, opts, prompt });
-      const { lines = [], code = 0, stderr = '' } = script(calls.length, prompt) || {};
+      const { lines = [], code = 0, stderr = '', delay = 0 } = script(calls.length, prompt) || {};
       setImmediate(() => {
         for (const l of lines) child.stdout.write(`${JSON.stringify(l)}\n`);
         if (stderr) child.stderr.write(stderr);
         child.stdout.end();
-        setImmediate(() => child.emit('close', code));
+        setTimeout(() => child.emit('close', code), delay);
       });
     });
     return child;
@@ -445,4 +445,46 @@ test('opencode: model bisa dipilih per proyek dari room chat', async () => {
   studio.switchEngine(s.id, 'akun-a');
   assert.equal(studio.get(s.id).model, null);
   assert.throws(() => studio.setModel(s.id, 'openai/gpt-y'), /hanya untuk mesin opencode/);
+});
+
+test('opencode: langkah subagent di latar tetap tampil di chat (dibaca dari sesi anak)', async () => {
+  const root = project();
+  const exported = [];
+  const tool = (id, name, input, extra = {}) => ({ type: 'tool', id, name, state: { status: 'completed', input, ...extra } });
+  const sessions = {
+    ses_child: {
+      messages: [
+        { type: 'assistant', content: [{ type: 'reasoning', text: 'mikir' }, tool('a1', 'shell', { command: 'python horror.py --stage build', description: 'Build lantern' })] },
+        { type: 'assistant', content: [tool('a2', 'write', { path: join(root, 'contents', 'x', 'shots.js') }), tool('a3', 'shell', { command: 'render' }, { status: 'error', error: 'exit 1' })] },
+        { type: 'assistant', content: [tool('a4', 'subagent', { agent: 'general', prompt: 'cek' }, { metadata: { sessionID: 'ses_grand' } })] },
+        { type: 'idle', outcome: 'succeeded' },
+      ],
+    },
+    ses_grand: { messages: [{ type: 'assistant', content: [tool('b1', 'read', { path: join(root, 'topics', 'x.json') })] }, { type: 'idle' }] },
+  };
+  const { studio } = studioWith(root, () => ({
+    lines: [
+      { type: 'step_start', sessionID: 'ses_main', part: {} },
+      ocTool('subagent', { agent: 'horror-producer', description: 'Produksi' }, { metadata: { metadata: { sessionID: 'ses_child', status: 'running' } } }, 'ses_main'),
+      { type: 'background_wait', sessionID: 'ses_main', jobs: [{ id: 'ses_child', kind: 'subagent' }] },
+    ],
+    delay: 150,
+  }), {
+    subPollMs: 20,
+    opencode: { ...OC.opencode, exportSession: async (sid) => { exported.push(sid); return sessions[sid] || null; } },
+  });
+  const s = studio.create({ skill: 'explain-video', idea: 'Horor' });
+  await until(() => !studio.isRunning(s.id));
+  const tools = studio.get(s.id).messages.filter((m) => m.role === 'tool');
+  assert.deepEqual(tools.map((m) => m.text), [
+    'Agen horror-producer: Produksi',
+    '↳ horror-producer: Menjalankan: Build lantern',
+    '↳ horror-producer: Menulis contents/x/shots.js',
+    '↳ horror-producer: Menjalankan: render',
+    '↳ horror-producer: Agen general: cek',
+    '↳ general: Membaca topics/x.json',
+  ]);
+  assert.equal(tools[3].error, 'exit 1');
+  // sesi yang sudah idle tidak dibaca ulang terus-menerus
+  assert.ok(exported.filter((x) => x === 'ses_child').length <= 2, `export berulang: ${exported.join(',')}`);
 });

@@ -7,7 +7,7 @@ import { copyFileSync, cpSync, createWriteStream, existsSync, mkdirSync, readFil
 import { extname, join, relative, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { findCaption } from './caption.js';
-import { MODEL_RE, OPENCODE_ID, listOpencodeModels, normalizeOpencodeTool, opencodeArgs, opencodeConfig, syncOpencodeAgents } from './opencode.js';
+import { MODEL_RE, OPENCODE_ID, exportOpencodeSession, listOpencodeModels, sessionSteps, normalizeOpencodeTool, opencodeArgs, opencodeConfig, syncOpencodeAgents } from './opencode.js';
 import { CLAUDE_BIN, ensureWorkspaceTrusted, killTree, listClaudeInstances, resolveInstanceDir } from './claudeAgent.js';
 
 // Tampilan untuk skill yang dikenal. Skill lain di .claude/skills tetap muncul dengan tampilan umum.
@@ -242,7 +242,9 @@ export function createStudio(opts) {
   }
 
   // Mesin utama: opencode (satu "akun" virtual). Akun Claude Code di ~/claude-instances = cadangan.
-  const oc = opts.opencode?.enabled ? { bin: opts.opencode.bin || 'opencode', model: opts.opencode.model || '' } : null;
+  const oc = opts.opencode?.enabled
+    ? { bin: opts.opencode.bin || 'opencode', model: opts.opencode.model || '', exportSession: opts.opencode.exportSession }
+    : null;
   const ocRules = join(dataDir, 'opencode-rules.md');
   if (oc) {
     writeFileSync(ocRules, `# Aturan Studio (Render Hub)\n\n${SYSTEM_PROMPT}\n${OPENCODE_RULES}\n`);
@@ -254,6 +256,7 @@ export function createStudio(opts) {
     }
   }
   const isOc = (s) => s.instanceId === OPENCODE_ID;
+  const subPollMs = opts.subPollMs ?? 8000; // jeda baca progres subagent opencode
 
   // daftar model opencode (untuk pilihan model per proyek), diperbarui di latar paling cepat tiap 10 menit
   const listModels = opts.opencode?.listModels || (() => listOpencodeModels(oc.bin));
@@ -514,7 +517,48 @@ export function createStudio(opts) {
     let stderr = '';
     let buf = '';
 
-    // event `opencode run --format json`: step_start / text / tool_use / step_finish / error
+    // Subagent opencode berjalan di latar (sesi anak) dan langkahnya tidak ikut di output `opencode run`.
+    // Selama run berjalan, sesi anak dibaca berkala lewat `opencode session export` dan tiap tool baru ditampilkan "↳ agen: ...".
+    const subs = new Map(); // sessionID -> { agent, seen:Set, idle }
+    let subTimer = null;
+    let subBusy = null;
+    const exportSession = oc?.exportSession || ((sid) => exportOpencodeSession(oc.bin, sid, root));
+    function watchSub(sid, agent) {
+      const w = subs.get(sid);
+      if (w) w.idle = false; // subagent yang sama diberi tugas lanjutan
+      else subs.set(sid, { agent, seen: new Set(), idle: false });
+      if (!subTimer) subTimer = setInterval(() => pollSubs(), subPollMs);
+    }
+    function pollSubs() {
+      if (subBusy) return subBusy;
+      subBusy = (async () => {
+        for (const [sid, w] of [...subs]) {
+          if (w.idle || finished) continue;
+          const data = await exportSession(sid);
+          if (!data) continue;
+          const { steps, idle } = sessionSteps(data);
+          let added = 0;
+          for (const st of steps) {
+            if (finished) return;
+            if (!st.id || w.seen.has(st.id)) continue;
+            w.seen.add(st.id);
+            const t = normalizeOpencodeTool(st.tool, st.input);
+            const m = pushMsg(s, { role: 'tool', text: `↳ ${w.agent}: ${summarizeTool(t.name, t.input, root)}`, tool: t.name, sub: true });
+            if (st.error) m.error = oneLine(st.error, 300);
+            if (t.name === 'Task' && st.childSession) watchSub(st.childSession, t.input.subagent_type || 'subagent');
+            added += 1;
+          }
+          w.idle = idle;
+          if (added) {
+            current = null;
+            saveSoon(s);
+          }
+        }
+      })().catch((err) => console.error('[studio] progres subagent:', err.message)).finally(() => { subBusy = null; });
+      return subBusy;
+    }
+
+    // event `opencode run --format json`: step_start / text / tool_use / step_finish / background_wait / error
     const handleOc = (e) => {
       if (e.sessionID && s.ocSession !== e.sessionID && e.type !== 'error') {
         s.ocSession = e.sessionID;
@@ -524,9 +568,7 @@ export function createStudio(opts) {
       if (e.type === 'text' && p.text?.trim()) {
         gotText = true;
         runTexts.push(p.text);
-        if (current) current.text += `
-
-${p.text}`;
+        if (current) current.text += `\n\n${p.text}`;
         else current = pushMsg(s, { role: 'assistant', text: p.text });
         return;
       }
@@ -537,6 +579,13 @@ ${p.text}`;
         const m = pushMsg(s, { role: 'tool', text: summarizeTool(t.name, t.input, root), tool: t.name });
         if (st.status === 'error') m.error = oneLine(st.error || st.output || 'gagal', 300);
         current = null;
+        // subagent di latar: pantau sesi anaknya agar langkahnya tetap terlihat di chat
+        const child = st.metadata?.metadata?.sessionID || st.metadata?.sessionID;
+        if (t.name === 'Task' && child) watchSub(child, t.input.subagent_type || 'subagent');
+        return;
+      }
+      if (e.type === 'background_wait' || e.type === 'step_start') {
+        if (subs.size) pollSubs(); // menunggu / baru kembali dari subagent: segarkan progresnya sekarang
         return;
       }
       if (e.type === 'step_finish') {
@@ -622,6 +671,7 @@ ${p.text}`;
       if (finished) return;
       finished = true;
       clearTimeout(timer);
+      clearInterval(subTimer);
       running.delete(s.id);
       if (buf.trim()) {
         try {

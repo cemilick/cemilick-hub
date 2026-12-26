@@ -4,7 +4,6 @@ import { rm } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { basename, extname, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { fileURLToPath } from 'node:url';
 import { config } from '../config.js';
 import { todayIn, formatTanggal } from '../time.js';
 import { COOKIE_NAME, parseCookies } from './auth.js';
@@ -17,19 +16,10 @@ import { findCaption } from './caption.js';
 import { getInsights } from './insights.js';
 import { makeThumb, thumbPath } from './renderer.js';
 
-const PUBLIC = fileURLToPath(new URL('./public/', import.meta.url));
-const STATIC = {
-  '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
-  '/style.css': ['style.css', 'text/css; charset=utf-8'],
-};
+// Render Hub hanya melayani API (UI penuh ada di React cemilick.com lewat gateway api.cemilick.com).
 const SECURITY_HEADERS = {
-  'Content-Security-Policy':
-    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://*.fbcdn.net; media-src 'self'; " +
-    "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
   'X-Content-Type-Options': 'nosniff',
-  'X-Frame-Options': 'DENY',
-  'Referrer-Policy': 'same-origin', // no-referrer membuat Chrome mengirim Origin: null pada form POST
-  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cache-Control': 'no-store',
 };
 
 class HttpError extends Error {
@@ -38,6 +28,13 @@ class HttpError extends Error {
     this.status = status;
   }
 }
+
+/** Epoch ms dari kolom waktu SQLite (`YYYY-MM-DD HH:MM:SS`, UTC tanpa sufiks Z). */
+const sqliteUtcMs = (value) => {
+  if (!value) return 0;
+  const s = String(value);
+  return Date.parse(/Z|[+-]\d\d:?\d\d$/.test(s) ? s : `${s.replace(' ', 'T')}Z`);
+};
 
 /**
 - Web Render Hub.
@@ -50,10 +47,6 @@ export function startHubServer(deps) {
   const incoming = resolve(config.hub.dir, 'incoming');
   mkdirSync(jobsRoot, { recursive: true });
   mkdirSync(incoming, { recursive: true });
-  // job 'studio' versi lama (dirender Claude) yang masih berjalan tidak dipantau lagi
-  for (const { id } of hubStore.abandonStudioJobs()) console.log(`[hub] job #${id} (render oleh Claude, versi lama) dihentikan`);
-  const page = (name) => readFileSync(join(PUBLIC, name));
-
   const clientIp = (req) =>
     (config.hub.trustCloudflare && req.headers['cf-connecting-ip']) || req.socket.remoteAddress || '?';
 
@@ -61,8 +54,7 @@ export function startHubServer(deps) {
     res.writeHead(status, { ...SECURITY_HEADERS, 'Cache-Control': 'no-store', ...headers });
     res.end(body);
   }
-  const json = (res, status, obj) => send(res, status, JSON.stringify(obj), { 'Content-Type': 'application/json; charset=utf-8' });
-  const redirect = (res, to, headers = {}) => send(res, 303, '', { Location: to, ...headers });
+  const json = (res, status, obj, headers = {}) => send(res, status, JSON.stringify(obj), { 'Content-Type': 'application/json; charset=utf-8', ...headers });
 
   function cookie(value, maxAge) {
     return `${COOKIE_NAME}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${config.hub.secureCookie ? '; Secure' : ''}`;
@@ -521,33 +513,57 @@ export function startHubServer(deps) {
     const sid = parseCookies(req.headers.cookie)[COOKIE_NAME];
     const session = auth.session(sid);
 
-    if (req.method === 'GET' && STATIC[path]) {
-      const [file, type] = STATIC[path];
-      return send(res, 200, page(file), { 'Content-Type': type, 'Cache-Control': 'no-cache' });
-    }
+    if (req.method === 'GET' && path === '/healthz') return json(res, 200, { ok: true });
 
-    if (req.method === 'GET' && path === '/') {
-      return send(res, 200, page(session ? 'index.html' : 'login.html'), { 'Content-Type': 'text/html; charset=utf-8' });
-    }
-
-    if (req.method === 'POST' && path === '/login') {
+    // Login JSON (dipanggil gateway api.cemilick.com; cookie hub_sid terpasang di host api.cemilick.com).
+    if (req.method === 'POST' && path === '/api/login') {
       if (!sameOrigin(req)) throw new HttpError(403, 'Origin tidak valid');
-      const form = new URLSearchParams(await readBody(req, 4096));
+      const raw = await readBody(req, 4096);
+      let token = '';
+      const ct = String(req.headers['content-type'] || '');
+      if (ct.includes('application/json')) {
+        let parsed;
+        try {
+          parsed = JSON.parse(raw || '{}');
+        } catch {
+          throw new HttpError(400, 'JSON tidak valid');
+        }
+        token = typeof parsed?.token === 'string' ? parsed.token : '';
+      } else {
+        token = new URLSearchParams(raw).get('token') ?? '';
+      }
       const ip = clientIp(req);
       const ua = req.headers['user-agent'];
-      const r = auth.login(form.get('token') ?? '', { ip, ua });
+      const r = auth.login(token.trim(), { ip, ua });
       if (!r.ok) {
-        if (r.reason === 'blocked') console.warn(`[hub] login diblokir sementara untuk ${ip}`);
-        return redirect(res, `/?e=${r.reason}`);
+        if (r.reason === 'blocked') {
+          console.warn(`[hub] login diblokir sementara untuk ${ip}`);
+          const retryAfter = Math.max(1, Math.ceil((r.retryAfterMs || 60_000) / 1000));
+          return json(res, 429, { error: 'Terlalu banyak percobaan gagal. Coba lagi beberapa menit lagi.' }, { 'Retry-After': String(retryAfter) });
+        }
+        return json(res, 401, { error: 'Token salah atau sudah kedaluwarsa (token berganti tiap hari).' });
       }
       tg(`🔐 Login baru ke Render Hub\nIP: ${ip}\nBrowser: ${String(ua ?? '-').slice(0, 150)}\n\nBukan kamu? Buka Render Hub → "Logout semua sesi", atau kirim /logoutall`);
-      return redirect(res, '/', { 'Set-Cookie': cookie(r.sid, config.hub.sessionDays * 86400) });
+      const created = auth.session(r.sid);
+      return json(res, 200, {
+        ok: true,
+        session: { expiresAt: created ? sqliteUtcMs(created.expires_at) : 0, createdAt: created ? sqliteUtcMs(created.created_at) : 0 },
+      }, { 'Set-Cookie': cookie(r.sid, config.hub.sessionDays * 86400) });
     }
 
-    if (req.method === 'POST' && path === '/logout') {
+    if (req.method === 'POST' && path === '/api/logout') {
       if (!sameOrigin(req)) throw new HttpError(403, 'Origin tidak valid');
       auth.logout(sid);
-      return redirect(res, '/', { 'Set-Cookie': cookie('', 0) });
+      return json(res, 200, { ok: true }, { 'Set-Cookie': cookie('', 0) });
+    }
+
+    // Cek sesi untuk gateway/UI.
+    if (req.method === 'GET' && path === '/api/session') {
+      if (!session) throw new HttpError(401, 'Sesi habis, silakan login lagi');
+      return json(res, 200, {
+        ok: true,
+        session: { expiresAt: sqliteUtcMs(session.expires_at), createdAt: sqliteUtcMs(session.created_at) },
+      });
     }
 
     // ---- semua di bawah ini butuh sesi ----
@@ -562,14 +578,14 @@ export function startHubServer(deps) {
         postedToday: store.postedOn(todayIn(tz)),
         publishTime: config.schedule.publishTime,
         archiveAfterDays: config.hub.archiveAfterDays,
-        session: { expiresAt: session.expires_at, createdAt: session.created_at },
+        session: { expiresAt: sqliteUtcMs(session.expires_at), createdAt: sqliteUtcMs(session.created_at) },
       });
     }
     if (req.method === 'POST' && path === '/api/upload') return handleUpload(req, res);
     if (req.method === 'POST' && path === '/api/logout-all') {
       const n = auth.logoutAll();
       tg(`🔒 Semua sesi Render Hub (${n}) sudah dikeluarkan.`);
-      return send(res, 200, '{"ok":true}', { 'Content-Type': 'application/json; charset=utf-8', 'Set-Cookie': cookie('', 0) });
+      return json(res, 200, { ok: true, count: n }, { 'Set-Cookie': cookie('', 0) });
     }
 
     if (req.method === 'GET' && path === '/api/insights') {
@@ -611,7 +627,6 @@ export function startHubServer(deps) {
       const status = err.status || (err instanceof SyntaxError ? 400 : 500);
       if (status >= 500) console.error('[hub]', err);
       if (res.headersSent) return res.destroy();
-      if (status === 401 && !req.url.startsWith('/api/') && !req.url.startsWith('/media/')) return redirect(res, '/');
       json(res, status, { error: status >= 500 ? 'Kesalahan server' : err.message });
     });
   });

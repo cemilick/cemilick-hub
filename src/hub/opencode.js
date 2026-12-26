@@ -44,6 +44,44 @@ export function listOpencodeModels(bin = 'opencode') {
 }
 export const MODEL_RE = /^[\w.-]+\/[\w.:@#/-]+$/;
 
+/** Isi sesi opencode (mis. subagent yang berjalan di latar) lewat `opencode session export <id>`. */
+export function exportOpencodeSession(bin, sessionId, cwd) {
+  return new Promise((done) => {
+    execFile(bin, ['session', 'export', sessionId], { cwd, timeout: 60_000, maxBuffer: 64 * 1024 * 1024, shell: process.platform === 'win32' }, (err, stdout) => {
+      try {
+        done(JSON.parse(stdout));
+      } catch {
+        done(null);
+      }
+    });
+  });
+}
+
+/**
+ * Langkah tool yang sudah selesai di sebuah sesi hasil export:
+ * [{ id, tool, input, status, error, childSession }] + idle (sesi sedang menganggur).
+ */
+export function sessionSteps(exported) {
+  const steps = [];
+  const msgs = Array.isArray(exported?.messages) ? exported.messages : [];
+  for (const m of msgs) {
+    for (const c of Array.isArray(m.content) ? m.content : Array.isArray(m.parts) ? m.parts : []) {
+      if (c?.type !== 'tool') continue;
+      const st = c.state || {};
+      if (st.status !== 'completed' && st.status !== 'error') continue;
+      steps.push({
+        id: c.id || c.callID,
+        tool: c.name || c.tool,
+        input: st.input || {},
+        status: st.status,
+        error: st.status === 'error' ? String(st.error || (st.content || []).map((x) => x.text || '').join(' ') || 'gagal') : null,
+        childSession: st.metadata?.sessionID || st.metadata?.metadata?.sessionID || null,
+      });
+    }
+  }
+  return { steps, idle: msgs.at(-1)?.type === 'idle' };
+}
+
 function splitFrontmatter(text) {
   const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(text);
   if (!m) return { fm: {}, body: text };
